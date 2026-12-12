@@ -47,7 +47,7 @@ nomove ~/code/shop
 
 `path` protects everything inside the folder. `nomove` protects only where the folder is: sweep never moves or renames it, but can still offer leftovers inside it. Git repos and folders with Claude sessions are treated as `nomove` even when they aren't listed.
 
-sweep also keeps anything git tracks, folders changed in the last 24 hours, and folders a running process or session is using. It lists keep entries that no longer point at anything, but never edits your keep files.
+sweep also keeps anything git tracks, folders changed in the last 24 hours, and folders a running process or session is using. It lists keep entries that no longer point at anything, but never removes them. When you tell Claude something is off limits, it adds a line to `never-touch.txt` in that folder.
 
 ## Running the script yourself
 
@@ -82,7 +82,7 @@ Transcripts older than 7 days: 214 Claude sessions + 96 Codex files, 1.8 GB
 
 ## Where it looks for repos
 
-`~/dev`, `~/code`, `~/projects`, `~/src`, `~/Desktop`, `~/Downloads`, `~/Documents` and `~/IdeaProjects` (three folders deep), plus every repo a running session is using. To use other folders:
+`~/dev`, `~/code`, `~/projects`, `~/src`, `~/Desktop`, `~/Downloads`, `~/Documents` and `~/IdeaProjects` (three folders deep), plus every repo a running session is using. macOS may ask once whether your terminal can access Documents, Desktop or Downloads. To use other folders:
 
 ```bash
 export SWEEP_SCAN_DIRS=~/work:~/oss
