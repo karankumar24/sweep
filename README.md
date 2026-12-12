@@ -32,13 +32,14 @@ Claude:  Stopped
          • 1.8 GB of chat logs older than a week.
 ```
 
-Then it asks you about each one.
+Then it asks you about each one. It can also tidy loose files in Downloads, Desktop, Documents and Movies: say "organize my Downloads".
 
 ## How it stays safe
 
 - **It stops a process only with proof.** The session that started it has ended, nothing is connected to it, nobody is working in its folder, and it's over a day old. If it can't check one of those, it asks.
 - **Anything a running Claude session started is left alone.**
 - **Worktrees and files go only when you say yes.** Files go to the Trash, never straight to deletion.
+- **Projects never move.** Moving a repo would cut it off from its Claude sessions and memory, so sweep only files loose files around them.
 - **You can mark things to keep.** Drop an empty `.sweep-keep` file in any folder.
 
 [The guide](docs/guide.md) covers the rest: keep lists, the optional startup reminder, and running the script on its own.
