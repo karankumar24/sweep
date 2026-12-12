@@ -1,1169 +1,935 @@
 #!/usr/bin/env python3
-"""Inspect stale Claude/Codex leftovers; change anything only with --apply."""
+"""sweep: find what coding agents left running or piled up on this Mac, and clean exactly what the owner picked.
+
+  sweep.py scan  [--mine DIR] [--days N] [--all] [--json]   look, change nothing, save a plan
+  sweep.py clean ID...        [--no-archive]                re-prove each picked item, then clean it
+  sweep.py stop  ID                                         stop one program a running session started (it may need it)
+  sweep.py restore ID_OR_WORDS                              put archived chats back
+  sweep.py keep  path|nomove|port VALUE                     never touch this again
+  sweep.py hide  ID...                                      stop showing a "Worth knowing" line
+  sweep.py remind                                           one line for a SessionStart hook
+
+Every item gets a verdict: "safe" (proved unused), "ask" (a reason to hesitate), or "keep" (in use or protected; clean refuses).
+"""
 import argparse
-import datetime as dt
-import getpass
 import glob
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
-HOME = Path.home()
-CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser()  # Claude Code's config dir
-STATE = CLAUDE / "sweep"  # outside the install folder, which a plugin update replaces
-CACHE = STATE / "last.json"
-KEEP_DIR = STATE / "keep"  # lines "path /abs", "port 5266", "pid 123"; "nomove /abs" = never move or rename, but its leftovers may be swept
-BROKER_ROOT = CLAUDE / "plugins/data/codex-openai-codex/state"
-PROJECTS = CLAUDE / "projects"
-CODEX_SESSIONS = HOME / ".codex/sessions"
-APP = HOME / "Library/Application Support/Claude"
-ARCHIVE_DIR = HOME / "Archives/claude-chats"
-SCRATCH = Path("/private/tmp") / f"claude-{os.getuid()}"  # Claude Code session scratch: <project>/<session-id>/
-# Where to look for git repos (to depth 3), besides the repos live sessions are in. SWEEP_SCAN_DIRS=dir1:dir2 replaces these.
-SCAN_BASES = tuple(Path(os.path.expanduser(d)) for d in os.environ.get("SWEEP_SCAN_DIRS", "").split(":") if d) or tuple(
-    HOME / d for d in ("dev", "code", "projects", "src", "Desktop", "Downloads", "Documents", "IdeaProjects"))
-MIN_TRANSCRIPT_DAYS = 7
-UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-PS = ("ps", "-axwwo", "pid=,ppid=,pgid=,etime=,%cpu=,rss=,user=,lstart=,command=")
-LSTART = re.compile(r"(\S+ \S+ +\d{1,2} \d\d:\d\d:\d\d \d{4}) +(.*)")  # ps lstart, e.g. "Thu Oct 29 16:14:18 2026"
-# Local counterpart of the app's Storage panel (get_storage_usage). The Cowork VM (vm_bundles, claude-code-vm) is never scanned.
-STORAGE = (("conversation history", [PROJECTS]),
-           ("other Claude Code history", [CLAUDE / n for n in ("file-history", "shell-snapshots", "paste-cache", "session-env",
-                                                                  "todos", "debug", "telemetry", "history.jsonl", "backups")]),
-           ("Codex sessions", [CODEX_SESSIONS]),
-           ("Codex logs and DBs", [HOME / ".codex/log", *map(Path, glob.glob(str(HOME / ".codex/logs_*.sqlite*")))]),
-           ("app scratch workspaces", [APP / "scratch-workspaces"]),
-           (f"session scratch ({SCRATCH})", [SCRATCH]),
-           ("Claude Code versions", [APP / "claude-code"]),
-           ("app web cache", [APP / n for n in ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
-                                               "GPUPersistentCache", "GraphiteDawnCache")]
-            + [HOME / "Library/Caches/com.anthropic.claudefordesktop", HOME / "Library/Caches/com.anthropic.claudefordesktop.ShipIt"]),
-           ("app logs", [HOME / "Library/Logs/Claude"]))
-BUILD_DIRS = {"node_modules", ".next", "dist", "build", ".turbo", ".vite", ".cache", "coverage", ".DS_Store", "out"}
-EXCLUDED_EXE = ("/System/", "/usr/libexec/", "/usr/sbin/", "/Applications/", "/Library/")
-AGENT = re.compile(r"app-server-broker\.mjs\s+serve\b|(?:\bcodex\s+app-server\b)|codex-code-mode-host\b|codex-companion\.mjs\s+task-worker\b")
-DEV = re.compile(r"(?:\b(?:npm|pnpm|yarn|bun|npx)(?:\s+exec)?\s+(?:run\s+)?(?:dev|start|preview|vite)\b|\b(?:vite|next)\s+(?:dev|start|preview)\b|node_modules/\.bin/vite\b|\besbuild\b.*--service\b|\btsc\s+--watch\b|\bvitest\b|\bturbo\b|\bpython(?:3(?:\.\d+)?)?\s+-m\s+http\.server\b|\bplaywright\b|chrome-headless-shell\b|Google Chrome for Testing\b)")
-# A live owner, matched on the executable (never on arguments): the Claude app or a Claude Code CLI.
-CLAUDE_OWNER = re.compile(r"^(?:/Applications/Claude\.app/|/(?:[^ ]| (?!-))*?/MacOS/claude(?:\s|$)|(?:\S*/)?claude(?:\s|$))")
-SNAPSHOT_SHELL = "/shell-snapshots/"  # the shell a Claude Code Bash call runs in
-BLENDER_BG = re.compile(r"/[Bb]lender(?:\.app/Contents/MacOS/[Bb]lender)?\s(?:.*\s)?(?:-b|--background)(?:\s|$)")
 
-def run(*args):
-    try:
-        return subprocess.run(args, text=True, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, check=False).stdout
-    except (OSError, ValueError):
-        return ""
-def lsof(*args):
-    """lsof's output and whether it ran: exit 1 with nothing on stderr only means nothing matched."""
-    try:
-        r = subprocess.run(("lsof", *args), text=True, capture_output=True, check=False)
-    except (OSError, ValueError):
-        return "", False
-    return r.stdout, r.returncode == 0 or (r.returncode == 1 and not r.stderr.strip())
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # python3 -I leaves the script's own folder out
+import guard  # noqa: E402
+from guard import DAY, Guard, ago, claude_dir, git, home, inside, run, short, size, trash, tree, write_private  # noqa: E402
 
-def etime_seconds(s):
-    days, sep, rest = s.partition("-")
-    parts = [int(x) for x in (rest if sep else s).split(":")]
-    if not 2 <= len(parts) <= 3:
-        raise ValueError(s)
-    return (int(days) * 86400 if sep else 0) + sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
+PLAN_HOURS = 2        # a picked id is only good while the owner can still remember what they saw
+OLD_PROCESS = 24      # hours; a younger orphan may be about to be picked up again
+QUIET_SCRATCH = 3     # days without a change before scratch counts as finished
+MIN_CHAT_DAYS = 7     # chats younger than this are never offered
+BIG_CACHE = 1e9       # bytes; smaller caches are not worth a line
+GROUPS = dict(processes="Running", worktrees="Worktrees", scratch="Session scratch", chats="Old chats")
 
-def parse_ps(raw):
-    out = {}
-    for line in raw.splitlines():
-        p = line.strip().split(None, 7)
-        if len(p) != 8:
-            continue
-        m = LSTART.match(p[7])  # start time, when ps was asked for lstart: with the pid it identifies the process
-        try:
-            pid, ppid, pgid = map(int, p[:3])
-            out[pid] = dict(pid=pid, ppid=ppid, pgid=pgid, age=etime_seconds(p[3]), cpu=float(p[4]), rss_kb=int(p[5]), user=p[6],
-                            start=" ".join(m.group(1).split()) if m else None, command=m.group(2) if m else p[7])
-        except ValueError:
-            continue
+DEV = re.compile(
+    r"(?:\b(?:npm|pnpm|yarn|bun|npx)(?:\s+exec)?\s+(?:run\s+)?(?:dev|start|preview|vite)\b"
+    r"|\b(?:vite|next|astro|nuxt)\s+(?:dev|start|preview)\b|node_modules/\.bin/(?:vite|next|astro|nuxt)\b|\bnext-server\b"
+    r"|\besbuild\b.*--service\b|\btsc\s+--watch\b|\bvitest\b|\bturbo\b"
+    r"|\bpython(?:3(?:\.\d+)?)?\s+-m\s+http\.server\b|\bplaywright\b|chrome-headless-shell\b|Google Chrome for Testing\b)", re.I)
+CODEX = re.compile(r"app-server-broker\.mjs\s+serve\b|\bcodex\s+app-server\b|codex-code-mode-host\b|codex-companion\.mjs\s+task-worker\b")
+BLENDER = re.compile(r"/blender(?:\.app/Contents/MacOS/blender)?\s(?:.*\s)?(?:-b|--background)(?:\s|$)", re.I)  # not the open app
+AWAKE = re.compile(r"^(?:/usr/bin/)?caffeinate\b")
+SYSTEM = ("/System/", "/usr/libexec/", "/usr/sbin/", "/Applications/", "/Library/")
+SHELL_CALL = "/shell-snapshots/"  # the shell that wraps one Bash call of a Claude session
+CLAUDE_APP = re.compile(r"Claude\.app/Contents/(?:MacOS|Helpers|Frameworks)/")
+
+
+def item(group, identity, verdict, title, why, **more):
+    """One thing that could be cleaned. The id comes from what it is, so a later scan cannot give it to something else."""
+    key = hashlib.sha256(f"{group}|{identity}".encode()).hexdigest()[:7]
+    return dict(id=group[0] + key, group=group, verdict=verdict, title=title, why=list(why), bytes=more.pop("bytes", 0), **more)
+
+
+def judge(hard, soft, proof):
+    """(verdict, reasons): hard reasons win, then soft ones, and only proof with neither is safe."""
+    return ("keep", hard) if hard else ("ask", soft) if soft else ("safe", proof)
+
+
+# ---------------------------------------------------------------- processes
+
+def processes_now(pid=None):
+    """{pid: dict(ppid, age, cpu, rss, start, command)} from ps. start plus pid identifies a process; pids get reused."""
+    which = ("-p", pid) if pid else ("-ax",)
+    out, _ = run("ps", "-wwo", "pid=,ppid=,uid=,etime=,%cpu=,rss=,lstart=,command=", *which)
+    table = {}
+    for line in out.splitlines():
+        m = re.match(r"\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+([\d.,]+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)", line)
+        if m:
+            table[int(m[1])] = dict(ppid=int(m[2]), uid=int(m[3]), age=seconds(m[4]), cpu=float(m[5].replace(",", ".")),
+                                    rss=int(m[6]) * 1024, start=" ".join(m[7].split()), command=m[8])
+    return table
+
+
+def seconds(etime):
+    """ps etime, [[dd-]hh:]mm:ss, in seconds."""
+    days, dash, rest = etime.rpartition("-")
+    total = 0
+    for part in rest.split(":"):
+        total = total * 60 + int(part)
+    return total + (int(days) * DAY if dash else 0)
+
+
+def known_kind(command):
+    """A kind of process agents start and leave behind. Programs of macOS and installed apps never match."""
+    if BLENDER.search(command) or AWAKE.search(command):
+        return True
+    if command.startswith(SYSTEM) and not re.search(r"/Python3?\.framework/", command):  # the Mac's own python3 lives in /Library
+        return False
+    return not CLAUDE_APP.search(command) and bool(DEV.search(command) or CODEX.search(command))
+
+
+def family(root, table):
+    """root and everything it started, children first."""
+    kids = {}
+    for pid, p in table.items():
+        kids.setdefault(p["ppid"], []).append(pid)
+    out = []
+
+    def visit(pid):
+        for kid in kids.get(pid, []):
+            visit(kid)
+        out.append(pid)
+    visit(root)
     return out
 
-def candidate(command):
-    exe = command.split(None, 1)[0] if command.strip() else ""
-    if BLENDER_BG.search(command):  # headless render; the interactive Blender (MCP) has no -b
-        return True
-    return bool(exe and not exe.startswith(EXCLUDED_EXE)
-                and "Claude.app/" not in command and "Claude Helper" not in command
-                and (AGENT.search(command) or DEV.search(command)))
 
-def descendants(root, table):
-    children = {}
-    for p in table.values():
-        children.setdefault(p["ppid"], []).append(p["pid"])
-    result = []
-    def visit(pid):
-        for child in children.get(pid, []):
-            visit(child)
-        result.append(pid)
-    visit(root)
-    return result
-
-def protected_pids(table, keep):
-    protected = {0, 1, *keep}
-    pid = os.getpid()
-    while pid > 1 and pid not in protected:
-        protected.add(pid)
-        pid = table.get(pid, {}).get("ppid", 1)
-    for pid, p in table.items():
-        if "Claude.app/" in p["command"] or "Claude Helper" in p["command"]:
-            protected.add(pid)
-    return protected
-
-def cwd_map():
-    raw = run("lsof", "-a", "-d", "cwd", "-Fpn", "-u", getpass.getuser())  # -a: AND, or every open file is listed too
-    found, pid = {}, None
-    for line in raw.splitlines():
-        if line.startswith("p") and line[1:].isdigit():
-            pid = int(line[1:])
-        elif line.startswith("n") and pid is not None:
-            found[pid] = line[1:]
-    return found
-
-def listeners():
-    """({pid: {ports}} of this user's listening TCP sockets, whether lsof could check)."""
-    raw, ok = lsof("-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn")
-    found, pid = {}, None
-    for line in raw.splitlines():
-        if line.startswith("p") and line[1:].isdigit():
-            pid = int(line[1:])
-        elif line.startswith("n") and pid is not None:
-            found.setdefault(pid, set()).add(line.rsplit(":", 1)[-1])
-    return found, ok
-def ports(pids, listen):
-    return sorted({port for pid in pids for port in listen.get(pid, ())}, key=int)
-
-def label(command, listening):
-    if "app-server-broker.mjs" in command:
-        return "codex broker"
-    if "codex-companion.mjs" in command:
-        return "codex task worker"
-    if BLENDER_BG.search(command):
-        return "blender -b"
-    if not candidate(command):
-        return "unknown kind" + (" :" + ",".join(listening) if listening else "")
-    name = next((n for n in ("vite", "next", "esbuild", "tsc", "vitest", "turbo", "http.server",
-                            "playwright", "chrome-headless-shell", "Google Chrome for Testing") if n in command), "dev server")
-    return name + (" :" + ",".join(listening) if listening else "")
-
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-def chain(pid, table):
-    """pid and its ancestors, nearest first, up to (not including) launchd."""
-    out = []
+def ancestors(pid, table):
+    out, pid = [], table.get(pid, {}).get("ppid", 0)
     while pid > 1 and pid in table and pid not in out:
         out.append(pid)
         pid = table[pid]["ppid"]
     return out
-def env_owner(pid):
-    """CLAUDE_PID from the process environment: the Claude Code session that started it (ps -E, own processes only)."""
-    m = re.search(r"\bCLAUDE_PID=(\d+)", run("ps", "-E", "-ww", "-o", "command=", "-p", str(pid)))
-    return int(m.group(1)) if m else None
-def owner_map():
-    """{pid: CLAUDE_PID} for every own process whose environment names the Claude Code session that started it."""
+
+
+def starters():
+    """{pid: pid of the Claude session that started it}, from CLAUDE_PID, which Claude Code gives everything it runs."""
+    out, _ = run("ps", "-axwwE", "-o", "pid=,command=", "-U", os.getuid())
     found = {}
-    for line in run("ps", "-axwwE", "-o", "pid=,command=", "-U", getpass.getuser()).splitlines():
-        m = re.search(r"\bCLAUDE_PID=(\d+)", line)
-        pid = line.split(None, 1)[0] if line.strip() else ""
-        if m and pid.isdigit():
-            found[int(pid)] = int(m.group(1))
+    for line in out.splitlines():
+        m = re.match(r"\s*(\d+)\s.*\bCLAUDE_PID=(\d+)", line)
+        if m:
+            found[int(m[1])] = int(m[2])
     return found
-def tcp_clients():
-    """({port: {pids}} of local ESTABLISHED TCP connections by the remote (server) port, whether lsof could check)."""
-    found, pid = {}, None
-    raw, ok = lsof("-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpn")
-    for line in raw.splitlines():
-        if line.startswith("p") and line[1:].isdigit():
+
+
+def sockets(state):
+    """lsof's TCP sockets in state as (pid, address), and whether it could look."""
+    try:
+        r = subprocess.run(("lsof", "-nP", "-iTCP", f"-sTCP:{state}", "-Fpn"), text=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return [], False
+    out, pid = [], None
+    for line in r.stdout.splitlines():
+        if line[:1] == "p" and line[1:].isdigit():
             pid = int(line[1:])
-        elif line.startswith("n") and "->" in line and pid is not None:
-            found.setdefault(line.rsplit(":", 1)[-1], set()).add(pid)
-    return found, ok
-def orphan_verdict(live_owner, kept, owner, owner_alive, clients, session_cwd, parent=1, known=True, unchecked=""):
-    """keep / ask / orphaned, with the evidence. Only 'orphaned' is ever killed without the owner's yes."""
-    if live_owner:
-        return "keep", [f"live owner in its parent chain: pid {live_owner}"]
+        elif line[:1] == "n" and pid is not None:
+            out.append((pid, line[1:]))
+    return out, r.returncode == 0 or not r.stderr.strip()  # exit 1 with a quiet stderr only means nothing matched
+
+
+def is_claude(command):
+    return bool(guard.CLAUDE_EXE.match(command) or CLAUDE_APP.search(command))
+
+
+def process_name(command, ports):
+    names = (("app-server-broker", "Codex broker"), ("codex-companion", "Codex worker"), ("codex", "Codex"), ("next", "next"),
+             ("vite", "vite"), ("astro", "astro"), ("nuxt", "nuxt"), ("esbuild", "esbuild"), ("vitest", "vitest"), ("tsc", "tsc"),
+             ("turbo", "turbo"), ("http.server", "python http.server"), ("headless", "headless Chrome"),
+             ("chrome for testing", "test Chrome"), ("playwright", "playwright"), ("caffeinate", "caffeinate (keeps the Mac awake)"))
+    low = command.lower()
+    name = "background Blender" if BLENDER.search(command) else next((label for key, label in names if key in low), "")
+    if not name or not known_kind(command):
+        name = os.path.basename(command.split(None, 1)[0]) if command.strip() else "?"
+    return name + "".join(f" :{p}" for p in ports)
+
+
+def find_processes(g, table=None, listening=None, clients=None, owners=None):
+    """Trees that lost their parent, and dev servers still running under one. Arguments are for tests."""
+    table = processes_now() if table is None else table
+    listen, listen_ok = sockets("LISTEN") if listening is None else listening
+    talk, talk_ok = sockets("ESTABLISHED") if clients is None else clients
+    owners = starters() if owners is None else owners
+    if not (listen_ok and talk_ok):
+        g.unchecked.append("which ports are open or in use (lsof failed)")
+    if not table:
+        g.unchecked.append("which programs are running (ps failed)")
+    ports = {}
+    for pid, address in listen:
+        ports.setdefault(pid, set()).add(address.rsplit(":", 1)[-1])
+    mine, me = {os.getpid(), *ancestors(os.getpid(), table)}, os.getuid()
+    out, seen = [], set()
+    for root in sorted(table):
+        p = table[root]
+        if root in seen or root in mine or p["uid"] != me or is_claude(p["command"]):
+            continue
+        members = family(root, table)
+        kind = known_kind(p["command"]) or (SHELL_CALL in p["command"] and any(known_kind(table[m]["command"]) for m in members))
+        orphan = p["ppid"] == 1
+        open_ports = sorted({x for m in members for x in ports.get(m, ())}, key=int)
+        starter = owners.get(root)
+        starter_runs = starter in table and is_claude(table[starter]["command"])
+        if orphan:
+            # Unknown kinds are worth a line only when an ended session started them, or they hold a port.
+            if not kind and not (starter and not starter_runs) and not (open_ports and not p["command"].startswith(SYSTEM)):
+                continue
+        else:
+            parent = table.get(p["ppid"], {}).get("command", "")
+            if not kind or SHELL_CALL in p["command"] or (known_kind(parent) and SHELL_CALL not in parent):
+                continue  # show the top of a dev server's tree once
+        seen.update(members)
+        if set(members) & mine:
+            continue
+        outside = sorted({pid for pid, a in talk if "->" in a and a.rsplit(":", 1)[-1] in open_ports and pid not in members})
+        out.append(process_item(g, table, root, members, kind, orphan, open_ports, starter, starter_runs, outside,
+                                listen_ok and talk_ok))
+    return out
+
+
+def process_item(g, table, root, members, kind, orphan, open_ports, starter, starter_runs, outside, sockets_ok):
+    p, hard, soft = table[root], [], []
+    folders = [c for m in members if (c := g.cwds.get(m))]
+    if set(members) & set(g.kept("pid")) or set(map(int, open_ports)) & set(g.kept("port")):
+        hard.append("on the keep list")
+    kept = next((k for k in g.kept("path") for c in folders if inside(c, k)), None)
     if kept:
-        return "keep", [kept if isinstance(kept, str) else "declared in a keep file or --keep"]
-    if owner and owner_alive:
-        return "keep", [f"started by Claude session pid {owner}, still running"]
-    if clients:
-        return "keep", ["its port is in use by pid " + ", ".join(map(str, clients))]
-    if parent != 1:
-        return "ask", [f"parent pid {parent} is alive but is not a Claude session"]
-    evidence = ["reparented to launchd (ppid 1): its parent exited"]
-    if unchecked:  # a failed lsof proves nothing
-        return "ask", evidence + [f"could not check {unchecked}"]
-    evidence.append("no process outside its tree is connected to its ports")
-    if session_cwd:
-        return "ask", evidence + [f"cwd is inside live session folder {session_cwd}"]
-    if not owner:
-        return "ask", evidence + ["no CLAUDE_PID in its environment: owner unknown"]
-    evidence.append(f"the Claude session that started it (pid {owner}) has exited")
-    if not known:  # a kind of leftover sweep has no rule for: never killed without the owner's yes
-        return "ask", evidence + ["unknown kind of process: no rule says it is safe to kill"]
-    return "orphaned", evidence
-def assess(pid, table, members=(), listening=(), conns=None, keep=None, keep_ports=(), sessions=None, cwd=None,
-           owners=None, known=True, keep_paths=(), member_cwds=(), ports_ok=True, cwds_ok=True):
-    keep = keep or set()
-    ch = chain(pid, table)
-    live = next((a for a in ch[1:] if CLAUDE_OWNER.search(table[a]["command"]) or a in keep), None)  # ancestors only
-    owner = owners.get(pid) if owners is not None else env_owner(pid)
-    owner_alive = owner in table and bool(CLAUDE_OWNER.search(table[owner]["command"]))
-    members = set(members) or {pid}
-    clients = sorted({c for port in listening for c in (conns or {}).get(port, ()) if c not in members})
-    session_cwd = next((s for s in (sessions or {}).values() for c in (cwd, *member_cwds)  # any member, not just the root
-                        if s and c and (inside(c, s) or inside(s, c))), None)
-    kept_path = next((k for k in keep_paths for c in member_cwds if c and inside(c, k)), None)
-    kept = ("declared in a keep file or --keep" if members & keep or set(listening) & set(map(str, keep_ports))
-            else f"cwd inside kept path {kept_path}" if kept_path else "")
-    unchecked = " and ".join(n for n, ok in (("ports/clients", ports_ok), ("process cwds", cwds_ok)) if not ok)
-    verdict, evidence = orphan_verdict(live, kept, owner, owner_alive, clients, session_cwd, table[pid]["ppid"], known, unchecked)
-    return dict(verdict=verdict, evidence=evidence, owner_pid=owner, clients=clients,
-                chain=[f"{a} {table[a]['command'][:100]}" for a in ch] + ["1 launchd"])
-def identity(pid):
-    """(ppid, start time, command) of pid now, from a fresh ps; None once it has exited."""
-    p = parse_ps(run("ps", "-wwo", PS[2], "-p", str(pid))).get(pid)
-    return p and (p["ppid"], p["start"], p["command"])
-def kill_tree(members, table, grace=3):
-    """SIGTERM, then SIGKILL after `grace` s. Right before each signal a member's ppid, start time and command must still
-    match the scan, or it is skipped: its pid may have been reused."""
-    want = {n: (table[n]["ppid"], table[n].get("start"), table[n]["command"]) for n in members}
-    if any(want[n][1] is None or identity(n) != want[n] for n in members):
-        return "skipped (process changed)"
+        hard.append(f"works in {short(kept)}, which is on the keep list")
+    holder = next((a for a in ancestors(root, table) if is_claude(table[a]["command"])), None)
+    in_use = bool(holder or starter_runs)
+    if in_use:
+        hard.append("a running session started it")
+    elif not orphan:
+        soft.append(f"still running under {os.path.basename(table[p['ppid']]['command'].split()[0])} (pid {p['ppid']})")
+    if outside:
+        soft.append("something is connected to it: " + ", ".join(
+            os.path.basename(table[c]["command"].split(None, 1)[0]) if c in table else f"pid {c}" for c in outside[:3]))
+    broad = ("/", str(home()))  # a program started from here says nothing about which project it belongs to
+    session = next((s for s in (*g.live.values(), *g.unrecorded) for c in folders
+                    if s and (inside(c, s) or (c not in broad and inside(s, c)))), None)
+    if session and not holder:
+        soft.append(f"works in {short(session)}, where a session is running")
+    if orphan and not starter:
+        soft.append("no record of which session started it")
+    if orphan and not kind:
+        soft.append("not a kind of program sweep knows")
+    if orphan and p["age"] < OLD_PROCESS * 3600:
+        soft.append(f"only {p['age'] / 3600:.1f} hours old")
+    if not sockets_ok:
+        soft.append("could not check whether anything is connected to it")
+    if not g.cwds_ok:
+        soft.append("could not check which folder it works in")
+    verdict, why = judge(hard, soft, ["the session that started it has ended", "nothing is connected to it"])
+    where = f" in {short(g.cwds[root])}" if g.cwds.get(root) and g.cwds[root] != "/" else ""
+    return item("processes", f"{root} {p['start']} {p['command']}", verdict,
+                f"{process_name(p['command'], open_ports)}{where}", why, pid=root, command=p["command"][:200], in_use=in_use and len(hard) == 1,
+                detail=f"pid {root}, {len(members)} process{'es' * (len(members) > 1)}, "
+                       f"{size(sum(table[m]['rss'] for m in members))} of memory, up {ago(p['age'])}",
+                members=[[m, table[m]["start"], table[m]["command"]] for m in members])
+
+
+def same(member):
+    pid, start, command = member
+    now = processes_now(pid).get(pid)
+    return bool(now and start and (now["start"], now["command"]) == (start, command))
+
+
+def stop(members, grace=3.0):
+    """SIGTERM, then SIGKILL for what ignored it. Before each signal the process must still be the one that was scanned."""
+    if not all(same(m) for m in members):
+        return "changed since the scan, left alone"
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        for n in members:
-            if identity(n) == want[n]:
+        for m in members:
+            if same(m):
                 try:
-                    os.kill(n, sig)
+                    os.kill(m[0], sig)
                 except (ProcessLookupError, PermissionError):
                     pass
-        if sig == signal.SIGTERM:
-            deadline = time.monotonic() + grace
-            while time.monotonic() < deadline and any(alive(n) for n in members):
-                time.sleep(.1)
-    left = [n for n in members if (now := identity(n)) and now[1:] == want[n][1:]]  # same process, even if reparented
-    return "failed" if left else "killed"
-def process_sweep(table, hours, keep, apply, cwds, keep_ports=(), sessions=None, approved=(), keep_paths=(), listen=None,
-                  cwds_ok=True):
-    """Trees whose root was reparented to launchd and that run dev servers, browsers, Blender -b or Codex, or listen on TCP.
-    --apply kills only proven orphans, plus 'ask' trees the owner approved by root pid (--kill)."""
-    protected = protected_pids(table, keep)
-    listen, listen_ok = listen or listeners()
-    trees, used, conns, owners = [], set(), None, owner_map()
-    for root, p in sorted(table.items()):
-        if (root in used or root in protected or root <= 1 or p["ppid"] != 1
-                or p["user"] != getpass.getuser()):
-            continue
-        members = descendants(root, table)
-        known = candidate(p["command"]) or (SNAPSHOT_SHELL in p["command"] and any(candidate(table[m]["command"]) for m in members))
-        owner = owners.get(root)
-        listening = ports(members, listen)
-        if not known and not (owner and not (owner in table and CLAUDE_OWNER.search(table[owner]["command"]))) and not (
-                listening and not p["command"].startswith(EXCLUDED_EXE) and not CLAUDE_OWNER.search(p["command"])):
-            continue  # unknown kinds are listed only when an exited Claude session started them or they listen on TCP
-        used.update(members)
-        if listening and conns is None:
-            conns = tcp_clients()
-        item = dict(pid=root, pids=members, label=label(p["command"], listening), command=p["command"][:160],
-                    age_hours=round(p["age"] / 3600, 1), cwd=cwds.get(root), ports=listening,
-                    cpu=round(sum(table[n]["cpu"] for n in members), 1),
-                    rss_mb=round(sum(table[n]["rss_kb"] for n in members) / 1024, 1),
-                    **assess(root, table, members, listening, conns and conns[0], protected, keep_ports, sessions, cwds.get(root),
-                             owners, known, keep_paths, [cwds.get(m) for m in members],
-                             listen_ok and (not listening or conns[1]), cwds_ok))
-        if item["verdict"] == "orphaned" and p["age"] < hours * 3600:  # listed, but too young to kill without a yes
-            item["verdict"] = "ask"
-            item["evidence"] = item["evidence"] + [f"only {item['age_hours']}h old: proven orphans are killed after {hours:g}h"]
-        go = item["verdict"] == "orphaned" or (item["verdict"] == "ask" and root in approved)
-        item["status"] = {"orphaned": "would kill", "ask": "ask owner", "keep": "keep"}[item["verdict"]]
-        if apply and go:
-            print(f"killing {item['label']} pid {root} ({len(members)} procs): {item['command']}\n"
-                  f"  chain: {' <- '.join(item['chain'])}\n  why: {'; '.join(item['evidence'])}"
-                  + ("; approved by owner" if item["verdict"] == "ask" else ""), file=sys.stderr, flush=True)
-            item["status"] = kill_tree(members, table)
-        trees.append(item)
-    return trees
-def owner_desc(pid, table):
-    """Who keeps a process alive: the nearest Claude Code session, the Claude app (previews, terminal panel) or another parent."""
-    ch = chain(pid, table)[1:]
-    for a in ch:
-        cmd = table[a]["command"]
-        if re.search(r"/MacOS/claude(?:\s|$)|(?:^|/)claude\s", cmd) and "Claude.app/" not in cmd.split(None, 1)[0]:
-            return f"Claude Code session pid {a}"
-    for a in ch:
-        if re.match(r"/bin/(?:ba|z)?sh -l\b", table[a]["command"]):
-            return f"terminal shell pid {a} (Claude app terminal panel or Terminal)"
-    for a in ch:
-        if "Claude.app/" in table[a]["command"]:
-            return f"Claude app pid {a} (preview server)"
-    return f"parent pid {ch[0]} {table[ch[0]]['command'][:60]}" if ch else "launchd"
-def kept_servers(table, trees, cwds, listen=None):
-    """Dev servers that live owners keep (never reparented, so process_sweep skips them): listed, never killed without a yes."""
-    seen, listen = {n for t in trees for n in t["pids"]}, (listen or listeners())[0]
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            if not any(same(m) for m in members):
+                return "stopped"
+            time.sleep(0.1)
+    return "would not stop"
+
+
+# ---------------------------------------------------------------- git worktrees
+
+def worked_in():
+    """Folders Claude has worked in, read from the chats themselves (project folder names cannot be turned back into paths)."""
     out = []
-    for pid, p in sorted(table.items()):
-        if (pid in seen or p["ppid"] == 1 or p["user"] != getpass.getuser() or SNAPSHOT_SHELL in p["command"]
-                or not DEV.search(p["command"]) or not candidate(p["command"])):
-            continue  # a Claude Bash call's wrapper shell is not the server; its child is
-        parent = table.get(p["ppid"], {}).get("command", "")
-        if DEV.search(parent) and candidate(parent) and SNAPSHOT_SHELL not in parent:
-            continue  # list the top of a dev-server tree once (npm run dev, not its node vite)
-        members = descendants(pid, table)
-        seen.update(members)
-        listening = ports(members, listen)
-        owner = owner_desc(pid, table)
-        out.append(dict(pid=pid, pids=members, label=label(p["command"], listening), command=p["command"][:160], ports=listening,
-                        age_hours=round(p["age"] / 3600, 1), cwd=cwds.get(pid), owner=owner,
-                        rss_mb=round(sum(table[n]["rss_kb"] for n in members) / 1024, 1),
-                        status="kept (live owner)" if owner.startswith("Claude") else "kept (parent running)"))
-    return out
-def explain(pid, table, cwds, sessions, keep):
-    members = descendants(pid, table)
-    listen, listen_ok = listeners()
-    listening = ports(members, listen)
-    conns, conns_ok = tcp_clients() if listening else ({}, True)
-    return dict(pid=pid, command=table[pid]["command"][:160], descendants=len(members) - 1, ports=listening, cwd=cwds.get(pid),
-                **assess(pid, table, members, listening, conns, protected_pids(table, set(keep["pids"])), keep["ports"], sessions,
-                         cwds.get(pid), known=candidate(table[pid]["command"]), keep_paths=keep["paths"],
-                         member_cwds=[cwds.get(m) for m in members], ports_ok=listen_ok and conns_ok, cwds_ok=os.getpid() in cwds))
-def broker_states(apply):
-    result = []
-    for path in BROKER_ROOT.glob("*/broker.json"):
-        try:
-            original = path.read_text()
-            pid = int(json.loads(original).get("pid"))
-            if pid > 0 and alive(pid):
-                continue
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            continue
-        item = dict(path=str(path), pid=pid, status="stale")
-        if apply:
+    for project in (claude_dir() / "projects").glob("*"):
+        newest = sorted(project.glob("*.jsonl"), key=lambda f: f.stat().st_mtime if f.exists() else 0)[-3:]
+        for f in reversed(newest):
             try:
-                current = path.read_text()
-                if current != original or (pid > 0 and alive(pid)):
-                    item["status"] = "skipped (changed)"
-                else:
-                    path.unlink()
-                    item["status"] = "deleted"
+                with open(f, errors="replace") as lines:
+                    folder = next((m[1] for _, line in zip(range(400), lines) if (m := re.search(r'"cwd":"((?:[^"\\]|\\.)*)"', line))), None)
             except OSError:
-                item["status"] = "skipped (changed)" if not path.exists() else "failed"
-        result.append(item)
-    return result
+                continue
+            if folder:
+                out.append(json.loads(f'"{folder}"'))
+                break
+    return out
 
-def repos(cwds=(), bases=SCAN_BASES):
-    """Main checkouts of git repos under bases (to depth 3) and of the repos holding the given cwds (live sessions')."""
-    found = []
+
+def repos(g):
+    """Main checkouts: where Claude worked, where sessions run, and the usual code folders to depth 3.
+    SWEEP_SCAN_DIRS=dir:dir replaces the usual folders."""
+    given = os.environ.get("SWEEP_SCAN_DIRS")
+    bases = [Path(d).expanduser() for d in given.split(":") if d] if given else [home() / d for d in ("dev", "code", "projects", "src")]
+    spots = [*worked_in(), *g.live.values(), *g.unrecorded]
     for base in bases:
-        if not base.is_dir():
-            continue
         for root, dirs, _ in os.walk(base):
-            depth = len(Path(root).relative_to(base).parts)
-            if (Path(root) / ".git").is_dir():
-                found.append(Path(root))
-            dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", ".claude")]
-            if depth >= 3:
-                dirs[:] = []
-    for cwd in cwds:
-        common = git("-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") if cwd and os.path.isdir(cwd) else ""
-        if common.endswith("/.git"):
-            found.append(Path(common).parent)
-    return list(dict.fromkeys(found))
-
-def worktree_records(raw):
-    for block in raw.strip().split("\n\n"):
-        fields = {}
-        for line in block.splitlines():
-            key, _, value = line.partition(" ")
-            fields[key] = value
-        if fields.get("worktree"):
-            yield fields
-
-def git(*args):
-    return run("git", *map(str, args)).strip()
-def activity(path):
-    times = []
-    try:
-        dotgit = path / ".git"
-        if dotgit.is_file():
-            target = dotgit.read_text().strip().removeprefix("gitdir: ")
-            gitdir = (path / target).resolve()
-            times.extend(p.stat().st_mtime for p in (gitdir / "index", gitdir / "HEAD") if p.exists())
-        times.extend(p.stat().st_mtime for p in path.iterdir() if p.name != ".git")
-    except OSError:
-        pass
-    return max(times, default=0)
-def inside(cwd, path):
-    return cwd == str(path) or cwd.startswith(str(path) + os.sep)
-def worktree_verdict(reasons, merged):
-    """removable only when nothing else holds it and HEAD is merged into the base branch;
-    pushed but unmerged is the owner's call (default keep)."""
-    if reasons:
-        return "keep"
-    return "removable" if merged else "ask"
-def base_ref(repo):
-    """The remote base branch origin/HEAD points at, verified; '' without one (then nothing there is 'removable')."""
-    ref = git("-C", repo, "rev-parse", "--abbrev-ref", "origin/HEAD")
-    return ref if ref.startswith("origin/") and ref != "origin/HEAD" and git("-C", repo, "rev-parse", "--verify", "-q", ref) else ""
-def worktrees(found, days, sizes, apply, remove, cwds, sessions=None, cwds_ok=True, keep_paths=()):
-    entries, extras = [], []
-    now = time.time()
-    for repo in found:
-        registered = set()
-        base = base_ref(repo)
-        for rec in worktree_records(run("git", "-C", str(repo), "worktree", "list", "--porcelain")):
-            path = Path(rec["worktree"])
-            if path.resolve() == repo.resolve():
-                continue
-            registered.add(str(path.resolve()))
-            if "prunable" in rec:
-                extras.append(dict(path=str(path), kind="prunable", detail=rec["prunable"]))
-                continue
-            dirty = len(git("-C", path, "status", "--porcelain", "--untracked-files=all").splitlines())
-            unpushed = git("-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes")
-            pushed = unpushed == "0"
-            merged = bool(base) and subprocess.run(("git", "-C", str(path), "merge-base", "--is-ancestor", "HEAD", base),
-                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-            stamp = git("-C", path, "show", "-s", "--format=%ct", "HEAD")
-            commit_days = round((now - int(stamp)) / 86400, 1) if stamp.isdigit() else None
-            idle_days = round((now - activity(path)) / 86400, 1)
-            active = [pid for pid, cwd in cwds.items() if inside(cwd, path)]
-            reasons = ([f"dirty ({dirty})"] if dirty else []) + ([] if pushed else [f"{unpushed or '?'} commits on no remote"])
-            ignored = sorted({l[3:].split("/")[0] for l in git("-C", path, "status", "--porcelain", "--ignored").splitlines()
-                              if l.startswith("!! ") and l[3:].split("/")[0] not in BUILD_DIRS})
-            if ignored:
-                reasons.append("ignored files: " + ", ".join(ignored[:5]))
-            if active:
-                reasons.append("process cwd inside")
-            if not cwds_ok:  # a failed lsof proves nothing
-                reasons.append("could not check process cwds")
-            if any(c and inside(c, str(path)) for c in (sessions or {}).values()):
-                reasons.append("live session cwd inside")
-            if (path / ".sweep-keep").exists() or any(inside(os.path.realpath(path), os.path.realpath(k))
-                                                      or inside(os.path.realpath(k), os.path.realpath(path)) for k in keep_paths):
-                reasons.append("keep declaration")
-            if idle_days < days:
-                reasons.append("recent activity")
-            item = dict(path=str(path), repo=str(repo), branch=rec.get("branch", "detached").removeprefix("refs/heads/"),
-                        dirty=dirty, pushed=pushed, commit_days=commit_days, idle_days=idle_days,
-                        merged=merged, base=base, active_pids=active, verdict=worktree_verdict(reasons, merged),
-                        reasons=reasons or ([] if merged else [f"pushed but not merged into {base}: owner decides" if base else
-                                                               "no origin/HEAD (git remote set-head origin -a): owner decides"]))
-            if sizes:
-                size = run("du", "-sk", str(path)).split()
-                item["size_mb"] = round(int(size[0]) / 1024, 1) if size and size[0].isdigit() else None
-            if apply and remove and item["verdict"] == "removable":
-                fresh_cwds, fresh_sessions = cwd_map(), live_sessions()
-                status = subprocess.run(("git", "-C", str(path), "status", "--porcelain", "--untracked-files=all"),
-                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                if (status.returncode or status.stdout or os.getpid() not in fresh_cwds
-                        or any(inside(os.path.realpath(c), os.path.realpath(path)) for c in fresh_cwds.values())
-                        or any(c and inside(os.path.realpath(c), os.path.realpath(path)) for c in fresh_sessions.values())):
-                    item["verdict"] = "skipped (changed)"
-                else:
-                    result = subprocess.run(("git", "-C", str(repo), "worktree", "remove", str(path)),
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-                    item["verdict"] = "removed" if result == 0 else "remove failed"
-            entries.append(item)
-        folder = repo / ".claude/worktrees"
-        try:
-            for path in folder.iterdir():
-                if path.is_dir() and str(path.resolve()) not in registered:
-                    extras.append(dict(path=str(path), kind="unregistered"))
-        except OSError:
-            pass
-        if apply and remove and folder.is_dir():  # only where sweep always pruned; other repos' prunable records are listed only
-            run("git", "-C", str(repo), "worktree", "prune")
-    return entries, extras
-def claude_dir():
-    """Claude Code's config dir, resolved at call time (tests point HOME elsewhere)."""
-    return Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser() if os.environ.get("CLAUDE_CONFIG_DIR") else HOME / ".claude"
-def settings():
-    path = claude_dir() / "settings.json"
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        data = {}
-    keys = ("autoCompactEnabled", "autoCompactWindow", "bashOutputMaxChars",
-            "cleanupPeriodDays", "desktopSessionCleanupPeriodDays")
-    values = {key: data.get(key) for key in keys}
-    values["env.BASH_MAX_OUTPUT_LENGTH"] = data.get("env", {}).get("BASH_MAX_OUTPUT_LENGTH")
-    advice = []
-    if not values["bashOutputMaxChars"] and not values["env.BASH_MAX_OUTPUT_LENGTH"]:
-        advice.append("Optional: bashOutputMaxChars (e.g. 15000) caps noisy Bash output.")
-    if not values["desktopSessionCleanupPeriodDays"]:
-        advice.append("Optional: desktopSessionCleanupPeriodDays sets how many days the Claude app keeps its sessions.")
-    return dict(values=values, recommendations=advice)
-def gb(n):
-    return f"{n / 1e9:.2f} GB"
-def tree_size(path, found=None):
-    """(bytes on disk, newest mtime, files) under path; never follows symlinks. found: a list to collect .git and .sweep-keep paths."""
-    total = newest = files = 0
-    stack = [str(path)]
-    while stack:
-        top = stack.pop()
-        try:
-            st = os.lstat(top)
-        except OSError:
-            continue
-        total += st.st_blocks * 512
-        newest = max(newest, st.st_mtime)
-        if found is not None and os.path.basename(top) in (".git", ".sweep-keep"):
-            found.append(top)
-        if not stat.S_ISDIR(st.st_mode):
-            files += 1
-            continue
-        try:
-            stack.extend(e.path for e in os.scandir(top))
-        except OSError:
-            pass
-    return total, newest, files
-def read_keep(folder=KEEP_DIR):
-    """Paths, ports and pids that sessions declared they need (folder/*.txt: "path /abs", "port 5266", "pid 123"),
-    and each declaration with its file (entries)."""
-    paths, kept_ports, pids, entries = [], set(), set(), []
-    for f in sorted(Path(folder).glob("*.txt")):
-        try:
-            lines = f.read_text().splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            kind, _, value = line.split("#", 1)[0].strip().partition(" ")
-            value = value.strip()
-            if kind == "path" and value:
-                paths.append(os.path.realpath(os.path.expanduser(value)))
-                entries.append((kind, paths[-1], str(f)))
-            elif kind == "nomove" and value:  # protects the location only, so it is not added to paths
-                entries.append((kind, os.path.realpath(os.path.expanduser(value)), str(f)))
-            elif kind in ("port", "pid") and value.isdigit():
-                (kept_ports if kind == "port" else pids).add(int(value))
-                entries.append((kind, value, str(f)))
-    return dict(paths=paths, ports=sorted(kept_ports), pids=sorted(pids), entries=entries)
-def tcp_listening():
-    """Every listening TCP port on this Mac, any user's (netstat); None when netstat failed."""
-    try:
-        r = subprocess.run(("netstat", "-anp", "tcp"), text=True, capture_output=True, check=False)
-    except OSError:
-        return None
-    return set(re.findall(r"\.(\d+)\s+\S+\s+LISTEN\b", r.stdout)) if r.returncode == 0 else None
-def stale_keeps(entries, listening):
-    """Keep declarations that no longer resolve (pid gone, nothing listening on the port, path missing): listed for the
-    owner to review; sweep never edits or deletes keep files. listening None = ports unchecked, so none listed."""
-    out = []
-    for k, v, f in entries:
-        why = ("process gone" if k == "pid" and not alive(int(v)) else "nothing listening" if k == "port" and listening is not None
-               and v not in listening else "missing" if k in ("path", "nomove") and not os.path.lexists(v) else "")
-        if why:
-            out.append(dict(kind=k, value=v, file=f, why=why))
-    return out
-def live_sessions():
-    """{sessionId: cwd} of Claude Code sessions whose CLI process is alive."""
+            if ".git" in dirs:
+                spots.append(root)
+            deep = len(Path(root).relative_to(base).parts) >= 3
+            dirs[:] = [] if deep else [d for d in dirs if d not in ("node_modules", ".git")]
     found = {}
-    for f in (claude_dir() / "sessions").glob("*.json"):
-        try:
-            d = json.loads(f.read_text())
-            if alive(int(d["pid"])):
-                found[d["sessionId"]] = d.get("cwd", "")
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-    return found
-def gentle():
-    try:
-        os.nice(19)
-    except OSError:
-        pass
-    run("taskpolicy", "-b", "-p", str(os.getpid()))  # background CPU and IO; children inherit it
-def busy(max_load, wait):
-    """Why heavy scans should not run now (None = go): a high 1-minute load."""
-    deadline = time.monotonic() + wait
-    while True:
-        load = os.getloadavg()[0]
-        if load < max_load:
-            return None
-        if time.monotonic() >= deadline:
-            return f"1-minute load {load:.1f} >= {max_load:g}"
-        time.sleep(5)
-def job_verdict(status, idle_min, session_live, stale_min=30, clear_hours=6, finished=False):
-    """A Codex job record that says queued/running: running, hung (ask) or stale (proven: long silent, its turn never
-    completed, and the Claude session recorded in it is gone, so the record can be cleared). session_live None: no
-    session recorded, so nothing proves its owner exited."""
-    if status not in ("queued", "running"):
-        return None
-    if idle_min <= stale_min:
-        return "running"
-    return "stale" if idle_min > clear_hours * 60 and session_live is False and not finished else "hung"
-def mark_job_failed(job_file, job_id):
-    patch = dict(status="failed", phase="failed", pid=None, completedAt=dt.datetime.now(dt.timezone.utc).isoformat(),
-                 errorMessage="sweep: no Codex activity for hours; record cleared")
-    for path in (job_file, job_file.parent.parent / "state.json"):
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        for job in [data] if path == job_file else data.get("jobs", []):
-            if job.get("id") == job_id:
-                job.update(patch)
-        tmp = path.with_name(path.name + ".sweep-tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, path)
-def job_activity(job_file):
-    """A job record, whether its log says the turn completed, its Codex session file, and minutes since any of them changed."""
-    job = json.loads(job_file.read_text())
-    log = Path(job.get("logFile") or job_file.with_suffix(".log"))
-    try:
-        finished = "Turn completed" in log.read_text(errors="ignore")
-    except OSError:
-        finished = False
-    thread = job.get("threadId")
-    session = next(iter(glob.glob(str(CODEX_SESSIONS / f"*/*/*/rollout-*-{thread}.jsonl"))), None) if thread else None
-    stamps = [p.stat().st_mtime for p in map(Path, filter(None, (job_file, log, session))) if p.exists()]
-    return job, finished, session, (time.time() - max(stamps)) / 60
-def codex_jobs(apply, clear_hours, live=()):
+    for spot in spots:
+        if spot and os.path.isdir(spot):
+            common, ok = git(spot, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            if ok and os.path.basename(common) == ".git":
+                found[os.path.realpath(os.path.dirname(common))] = None
+    return list(found)
+
+
+def already_in(repo, base, commit):
+    """Whether base has everything commit has: as an ancestor, or because merging it would change nothing (squash merges).
+    The trial merge writes its objects to a throwaway folder, so the repo is not changed."""
+    if git(repo, "merge-base", "--is-ancestor", commit, base)[1]:
+        return True
+    common, _ = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    with tempfile.TemporaryDirectory(prefix="sweep-") as scratch:
+        merged, ok = git(repo, "merge-tree", "--write-tree", base, commit,
+                         env=dict(GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=common + "/objects"))
+    target, known = git(repo, "rev-parse", "--verify", "-q", base + "^{tree}")
+    return ok and known and merged.splitlines()[:1] == [target]
+
+
+def find_worktrees(g, found=None):
     out = []
-    for job_file in BROKER_ROOT.glob("*/jobs/*.json"):
+    for repo in repos(g) if found is None else found:
+        listing, ok = git(repo, "worktree", "list", "--porcelain")
+        if not ok:
+            g.unchecked.append(f"worktrees of {short(repo)} (git failed)")
+            continue
+        base, has_base = git(repo, "rev-parse", "--abbrev-ref", "origin/HEAD")
+        base = base if has_base and base != "origin/HEAD" else ""
+        for block in listing.split("\n\n")[1:]:  # the first is the main checkout
+            fields = dict(line.partition(" ")[::2] for line in block.splitlines())
+            path = fields.get("worktree", "")
+            if path and "bare" not in fields and "prunable" not in fields:
+                out.append(worktree_item(g, repo, path, fields, base))
+    return out
+
+
+def worktree_item(g, repo, path, fields, base):
+    hard, soft = g.holds(path), []
+    if "locked" in fields:
+        hard.append("locked in git" + (f": {fields['locked']}" if fields["locked"] else ""))
+    status, ok = git(path, "status", "--porcelain", "--untracked-files=all", "--ignored")
+    if not ok:
+        hard.append("git could not read its state")
+    lines = status.splitlines()
+    changed = [x for x in lines if not x.startswith("!! ")]
+    if changed:
+        hard.append(f"{len(changed)} uncommitted file{'s' * (len(changed) > 1)}")
+    unpushed, ok = git(path, "rev-list", "--count", "HEAD", "--not", "--remotes")
+    if not ok or unpushed != "0":
+        hard.append(f"{unpushed or '?'} commits that exist only on this Mac")
+    rebuilt = {"node_modules", ".next", "dist", "build", ".turbo", ".vite", ".cache", "coverage", ".DS_Store", "out", "__pycache__", ".venv"}
+    private = sorted({x[3:].strip('"').rstrip("/") for x in lines if x.startswith("!! ")
+                      and not rebuilt & set(x[3:].strip('"').rstrip("/").split("/"))})
+    if private:
+        soft.append("holds files git ignores, which would go with it: " + ", ".join(private[:4]) + (" …" if len(private) > 4 else ""))
+    total, newest, _ = tree(path)
+    if g.now - newest < 2 * DAY:
+        soft.append(f"changed {ago(g.now - newest)} ago")
+    branch = fields.get("branch", "").replace("refs/heads/", "") or "no branch"
+    if not base:
+        soft.append("cannot tell whether it is merged: the repo has no origin/HEAD")
+    elif not hard and not already_in(path, base, "HEAD"):
+        soft.append(f"pushed, but not merged into {base}")
+    verdict, why = judge(hard, soft, [f"clean and pushed, and {base} already has all of it"])
+    return item("worktrees", f"{os.path.realpath(path)} {fields.get('HEAD')}", verdict, f"{short(path)} [{branch}]", why,
+                path=path, repo=repo, bytes=total)
+
+
+def remove_worktree(it):
+    """git refuses by itself when files are changed or untracked. The branch stays."""
+    _, ok = git(it["repo"], "worktree", "remove", it["path"])
+    return "removed, its branch stays" if ok and not os.path.lexists(it["path"]) else "git would not remove it"
+
+
+# ---------------------------------------------------------------- session scratch
+
+def scratch_root():
+    return Path(os.environ.get("CLAUDE_CODE_TMPDIR") or "/private/tmp") / f"claude-{os.getuid()}"
+
+
+def find_scratch(g, mine=None, root=None):
+    """Temporary folders of sessions: <project>/<session id>/, and the desktop app's s/<number>/, where the number is not the
+    session id, so its owner is found through the chats that name it."""
+    root, out, numbered = root or scratch_root(), [], []
+    if not root.is_dir():
+        return out
+    for top in sorted(root.iterdir()):
+        if top.is_symlink() or not top.is_dir():
+            continue
+        for d in sorted(top.iterdir()) if os.access(top, os.R_OK) else ():
+            if d.is_symlink() or not d.is_dir():
+                continue
+            if guard.SESSION_ID.fullmatch(d.name):
+                out.append(scratch_item(g, d, d.name, mine))
+            elif top.name == "s" and d.name.isdigit():
+                numbered.append(d)
+    named = g.named_in_chats({d: f"/s/{d.name}" for d in numbered}, QUIET_SCRATCH)
+    born = [os.stat(f).st_birthtime for f in (claude_dir() / "sessions").glob("*.json")]
+    for d in numbered:
+        out.append(scratch_item(g, d, None, mine, *named[d], any(abs(os.stat(d).st_birthtime - b) < 300 for b in born)))
+    return [x for x in out if x]
+
+
+def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False):
+    total, newest, blocked = tree(d)
+    if not total:
+        return None  # empty folders cost nothing
+    own = bool(mine) and inside(mine, d)
+    hard, soft = [w for w in g.holds(d) if not (own and "session" in w)], []
+    if not own and (live or sid in g.live):
+        hard.append("a running session uses it")
+    elif not own and newborn:
+        hard.append("made when a running session started")
+    if not own and g.unrecorded and not sid:
+        hard.append("a Claude is running that left no record of which folder is its own")
+    if blocked:
+        hard.append("parts of it cannot be read")
+    for repo in (os.path.dirname(x) for x in guard.find(d, {".git"})):
+        changed, ok = git(repo, "status", "--porcelain", "--untracked-files=all")
+        unpushed, counted = git(repo, "rev-list", "--count", "--all", "--not", "--remotes")
+        if not ok or changed or not counted or unpushed != "0":
+            (soft if own else hard).append(f"a git repo inside has work that is nowhere else: {os.path.relpath(repo, d)}")
+    chats = [f for f in glob.glob(str(claude_dir() / f"projects/*/{sid}.jsonl"))] if sid else []
+    last = max([newest, *(os.path.getmtime(f) for f in chats)])
+    if own:
+        soft.append("this session's own files")
+    elif recent or g.now - last < QUIET_SCRATCH * DAY:
+        soft.append(f"its session was active {ago(g.now - last)} ago" if not recent else "a chat from the last 3 days names it")
+    note = g.named_in_memory(d.name)
+    if note:
+        soft.append(f"Claude's memory names it ({note.name})")
+    verdict, why = judge(hard, soft, [f"its session has ended and nothing changed for {ago(g.now - last)}"])
+    biggest = sorted(((tree(e.path)[0], e.name) for e in os.scandir(d / "scratchpad")), reverse=True)[:3] if (d / "scratchpad").is_dir() else []
+    where = "this session" if own else d.parent.name.replace("-", "/")[-40:] if sid else "desktop app session"
+    return item("scratch", os.path.realpath(d), verdict, f"{where}: {d.name[:12]}", why, path=str(d), bytes=total, own=own,
+                detail="mostly " + ", ".join(n for _, n in biggest) if biggest else "")
+
+
+def clear_scratch(it):
+    """A finished session's folder goes whole. This session keeps its folder and loses only what is in its scratchpad."""
+    targets = [it["path"]]
+    if it["own"]:
+        pad = Path(it["path"]) / "scratchpad"
+        targets = [str(p) for p in pad.iterdir()] if pad.is_dir() else []
+    left = trash(targets)
+    return "in the Trash" if not left else f"{len(left)} parts could not be moved"
+
+
+# ---------------------------------------------------------------- old chats
+
+def app_sessions():
+    """{text of a desktop app session record: (title, archived)}. Opening a listed session needs its chat file."""
+    out = {}
+    for f in (home() / "Library/Application Support/Claude/claude-code-sessions").glob("*/*/*.json"):
         try:
-            job, finished, session, idle = job_activity(job_file)
+            text = f.read_text(errors="replace")
+            d = json.loads(text)
+            if isinstance(d, dict) and d.get("sessionId"):
+                out[text] = (d.get("title") or "untitled", bool(d.get("isArchived")))
         except (OSError, ValueError):
             continue
-        if job.get("status") not in ("queued", "running"):
-            continue
-        sid = job.get("sessionId")
-        item = dict(id=job.get("id"), workspace=job.get("workspaceRoot"), summary=(job.get("summary") or "")[:70],
-                    idle_min=round(idle), turn_completed=finished, session_file=session,
-                    claude_session=sid, session_live=sid in live if sid else None,
-                    verdict=job_verdict(job["status"], idle, sid in live if sid else None, clear_hours=clear_hours, finished=finished))
-        if apply and item["verdict"] == "stale":
-            try:  # re-check the record, its log and session files, and its Claude session right before writing
-                job, finished, _, idle = job_activity(job_file)
-                sid = job.get("sessionId")
-                if job_verdict(job.get("status"), idle, sid in live_sessions() if sid else None, clear_hours=clear_hours,
-                               finished=finished) != "stale":
-                    item["verdict"] = "skipped (changed)"
-                else:
-                    mark_job_failed(job_file, item["id"])
-                    item["verdict"] = "cleared"
-            except (OSError, ValueError):
-                item["verdict"] = "clear failed"
-        out.append(item)
     return out
-def has_marker(path, root):
-    """A .sweep-keep file in path or any parent up to root."""
-    p, root = Path(path), Path(root)
-    while True:
-        if (p / ".sweep-keep").exists():
-            return True
-        if p == root or p == p.parent:
-            return False
-        p = p.parent
-def bulk_verdict(path, age_hours, keep_paths, busy_cwds, mentioned, tracked, recent_hours, marker=False, cwds_ok=True):
-    reasons = (["has git-tracked files"] if tracked else []) + (["declared keep"] if marker or any(
-        inside(path, k) or inside(k, path) for k in keep_paths) else [])
-    if any(inside(c, path) for c in busy_cwds):
-        reasons.append("process cwd inside")
-    if not cwds_ok:
-        reasons.append("could not check process cwds")
-    if age_hours < recent_hours:
-        reasons.append(f"changed {age_hours:.0f}h ago")
-    if mentioned:
-        reasons.append("named in a live session's transcript")
-    return ("keep" if reasons else "candidate"), reasons
-def live_transcripts(live, self_id):
-    """Transcripts of every other live session, however long it has been idle. This session's is skipped: it holds
-    sweep's own earlier output, which names every candidate."""
-    files = []
-    for sid in live:
-        if sid != self_id:
-            files += glob.glob(str(PROJECTS / f"*/{sid}.jsonl")) + glob.glob(str(PROJECTS / f"*/{sid}/subagents/*.jsonl"))
-    return files
-def worktree_bulk(checkouts, keep_paths, cwds, live, self_id, min_mb, recent_hours, cwds_ok=True):
-    """Big gitignored, untracked folders inside checkouts (e.g. shots/tmp/*). Listed only; never deleted here."""
-    units = []
-    for wt in checkouts:
-        raw = run("git", "-C", wt, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
-        groups, entries = {}, list(filter(None, raw.split("\0")))
-        dirs = {e for e in entries if e.endswith("/")}
-        for rel in entries:
-            top = rel.split("/")[0]
-            if (top in BUILD_DIRS or top.startswith(".") or "__pycache__" in rel
-                    or any(rel.startswith(d) and rel != d for d in dirs)):  # git also lists *.log files inside a listed folder
-                continue
-            if rel.endswith("/"):
-                folder = os.path.join(wt, rel)
-                try:
-                    kids = list(os.scandir(folder))
-                except OSError:
-                    continue
-                if any(k.is_dir(follow_symlinks=False) for k in kids):  # shots/tmp/ -> one unit per lead folder
-                    for k in kids:
-                        groups[rel + k.name] = [rel + k.name]
-                else:
-                    groups[rel.rstrip("/")] = [rel.rstrip("/")]
-            else:
-                groups.setdefault(os.path.dirname(rel) + "/*", []).append(rel)  # loose ignored files per folder
-        for key, rels in groups.items():
-            sized = [tree_size(os.path.join(wt, r)) for r in rels]
-            size = sum(s[0] for s in sized)
-            if size < min_mb * 1e6:
-                continue
-            units.append(dict(checkout=wt, rel=key, path=os.path.join(wt, key.removesuffix("/*")), bytes=size,
-                              files=sum(s[2] for s in sized), age_hours=round((time.time() - max(s[1] for s in sized)) / 3600, 1),
-                              tracked=bool(run("git", "-C", wt, "ls-files", "--", *rels[:200]).strip())))
-    names = {u["rel"]: "/".join(u["rel"].removesuffix("/*").split("/")[-2:]) for u in units}
-    mentioned = set()
-    for f in live_transcripts(live, self_id):
-        try:
-            data = Path(f).read_bytes()
-        except OSError:
+
+
+def find_chats(g, days=MIN_CHAT_DAYS):
+    """Claude Code chats (<id>.jsonl with its <id>/ folder) and Codex rollouts, untouched for days. Memory is never included."""
+    cutoff, records, out = g.now - max(days, MIN_CHAT_DAYS) * DAY, app_sessions(), []
+    for f in sorted((claude_dir() / "projects").glob("*/*.jsonl")):
+        if not guard.SESSION_ID.fullmatch(f.stem) or f.is_symlink():
             continue
-        mentioned.update(rel for rel, n in names.items() if n.encode() in data)
-    busy_cwds = list(cwds.values())
-    for u in units:
-        u["verdict"], u["reasons"] = bulk_verdict(u["path"], u["age_hours"], keep_paths, busy_cwds, u["rel"] in mentioned,
-                                                  u["tracked"], recent_hours, has_marker(u["path"], u["checkout"]), cwds_ok)
-    return sorted(units, key=lambda u: -u["bytes"])
-def transcript_units(days, skip_ids, root=PROJECTS, codex_root=CODEX_SESSIONS, now=None):
-    """Sessions (Claude Code: <uuid>.jsonl + its <uuid>/; nothing else in a project folder is a session) and Codex rollout
-    files untouched for `days` (never under 7); memory folders and skip_ids (live sessions, this one) are never included."""
-    cutoff = (now or time.time()) - max(days, MIN_TRANSCRIPT_DAYS) * 86400
-    units = []
-    for proj in sorted(Path(root).iterdir()) if Path(root).is_dir() else []:
-        if not proj.is_dir():
+        paths = [str(p) for p in (f, f.with_suffix("")) if p.exists()]
+        sizes = [tree(p) for p in paths]
+        newest = max(s[1] for s in sizes)
+        if newest >= cutoff:
             continue
-        sids = sorted(e.name[:-6] for e in proj.iterdir() if e.name.endswith(".jsonl") and UUID.fullmatch(e.name[:-6]) and e.is_file())
-        for sid in sids:
-            paths = [proj / f"{sid}.jsonl"] + ([proj / sid] if (proj / sid).is_dir() else [])
-            sized = [tree_size(p) for p in paths]
-            newest = max(s[1] for s in sized)
-            if sid not in skip_ids and newest < cutoff:
-                units.append(dict(kind="claude", project=proj.name, sid=sid, paths=[str(p) for p in paths],
-                                  bytes=sum(s[0] for s in sized), newest=newest))
-    for f in glob.glob(str(Path(codex_root) / "**/*"), recursive=True):
-        try:
-            st = os.lstat(f)
-        except OSError:
-            continue
-        if (stat.S_ISREG(st.st_mode) and os.path.basename(f).startswith("rollout-") and f.endswith(".jsonl")
-                and st.st_mtime < cutoff and not any(s in f for s in skip_ids)):
-            units.append(dict(kind="codex", project="codex", sid=os.path.basename(f), paths=[f],
-                              bytes=st.st_blocks * 512, newest=st.st_mtime))
-    return units
-def unit_files(unit):
-    for p in unit["paths"]:
+        hard, soft = ["its session is running"] if f.stem in g.live else [], []
+        if any(inside(f, k) or inside(k, f) for k in g.kept("path")):
+            hard.append("on the keep list")
+        title, archived = next((v for text, v in records.items() if f.stem in text), (None, False))
+        if title and not archived:
+            hard.append("the app's sidebar still lists it")
+        elif title:
+            soft.append("in the app's Archived list, where it would open without its history")
+        verdict, why = judge(hard, soft, [f"untouched for {ago(g.now - newest)}"])
+        where = "no project" if "-scratch-workspaces-" in f.parent.name else f.parent.name.strip("-").split("-", 2)[-1]
+        name = f"\"{title}\" in {where}" if title else where
+        out.append(item("chats", f.stem, verdict, f"{name}, last used {time.strftime('%b %-d', time.localtime(newest))}", why, paths=paths,
+                        sid=f.stem, project=f.parent.name, newest=newest, bytes=sum(s[0] for s in sizes)))
+    codex = Path(os.environ.get("CODEX_HOME") or home() / ".codex") / "sessions"
+    for f in sorted(codex.glob("**/rollout-*.jsonl")):
+        st = f.lstat()
+        if f.is_file() and not f.is_symlink() and st.st_mtime < cutoff:
+            kept = any(inside(f, k) or inside(k, f) for k in g.kept("path"))
+            out.append(item("chats", str(f), "keep" if kept else "safe", f"Codex {f.stem[8:27]}",
+                            ["on the keep list" if kept else f"untouched for {ago(g.now - st.st_mtime)}"], paths=[str(f)], sid=f.stem,
+                            project="codex", newest=st.st_mtime, bytes=st.st_blocks * 512))
+    return out
+
+
+def archive_dir():
+    return home() / "Archives/claude-chats"
+
+
+def files_under(paths):
+    for p in paths:
         if os.path.isdir(p) and not os.path.islink(p):
             for d, _, names in os.walk(p):
                 yield from (os.path.join(d, n) for n in names)
         else:
             yield p
-def trash(paths):
-    """Move to the macOS Trash (the owner-approved way to delete outside a repo; the owner empties it)."""
-    for i in range(0, len(paths), 200):
-        subprocess.run(("/usr/bin/trash", *paths[i:i + 200]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return [p for p in paths if os.path.lexists(p)]
+
+
+def digest(stream):
+    h = hashlib.sha256()
+    with stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def stamp(path):
     try:
         st = os.lstat(path)
         return st.st_size, st.st_mtime_ns
     except OSError:
         return None
-def sha256(fh):
-    h = hashlib.sha256()
-    with fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-def verify_archive(tgz, names):
-    """names (relative to HOME) that are missing from the archive or whose archived size or sha256 differs from the file on disk."""
-    bad, seen = [], set()
-    with tarfile.open(tgz, "r|gz") as t:
-        for m in t:
-            if m.name not in names or m.name in seen:
-                continue
-            seen.add(m.name)
+
+
+def pack(items):
+    """Put the chats in one archive and compare every file in it with its original. Returns (archive, {changed file}) or raises."""
+    folder = archive_dir()
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    names = [os.path.relpath(f, home()) for it in items for f in files_under(it["paths"])]
+    if any(n.startswith("..") for n in names):
+        raise RuntimeError("chats outside the home folder cannot be archived")
+    if shutil.disk_usage(folder).free < sum(it["bytes"] for it in items) + 2e9:
+        raise RuntimeError("not enough free disk for the archive")
+    before = {n: stamp(home() / n) for n in names}
+    base = folder / f"chats-{time.strftime('%Y-%m-%d-%H%M%S')}"
+    n = 0
+    while any(Path(f"{base}{f'-{n}' if n else ''}{ext}").exists() for ext in (".tgz", ".index.txt")):
+        n += 1
+    target = Path(f"{base}{f'-{n}' if n else ''}.tgz")
+    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
+        for name in names:
             try:
-                same = (m.isfile() and m.size == os.lstat(HOME / m.name).st_size
-                        and sha256(t.extractfile(m)) == sha256(open(HOME / m.name, "rb")))
-            except OSError:
-                same = False
-            if not same:
-                bad.append(m.name)
-    return bad + [n for n in names if n not in seen]
-def archive_transcripts(units, mode):
-    """mode archive: one .tgz in ~/Archives/claude-chats, every member verified (size, sha256) against its unchanged original,
-    then the originals go to the Trash. mode trash: Trash only."""
-    result = dict(mode=mode, sessions=len(units), bytes=sum(u["bytes"] for u in units), status="nothing to do")
-    if not units:
-        return result
-    if not os.path.exists("/usr/bin/trash"):
-        return dict(result, status="stopped: /usr/bin/trash missing; nothing changed")
-    rels, moved = [[os.path.relpath(f, HOME) for f in unit_files(u)] for u in units], set()
-    if mode == "archive":
-        free = shutil.disk_usage(HOME).free
-        if free < result["bytes"] * 0.7 + 2e9:
-            return dict(result, status=f"stopped: only {gb(free)} free for the archive; nothing changed")
-        ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
-        ARCHIVE_DIR.chmod(0o700)
-        stem = f"claude-codex-chats-{time.strftime('%Y-%m-%d-%H%M%S')}"
-        suffix = 0
-        while True:
-            tgz = ARCHIVE_DIR / f"{stem}{f'-{suffix}' if suffix else ''}.tgz"
-            if not any(p.exists() for p in (tgz, tgz.with_suffix(".files.txt"), tgz.with_suffix(".index.txt"))):
-                break
-            suffix += 1
-        files = [f for r in rels for f in r]
-        snap = {f: stamp(HOME / f) for f in files}
-        listing = tgz.with_suffix(".files.txt")
-        listing.write_text("\n".join(files) + "\n")
-        tgz.with_suffix(".index.txt").write_text("kind\tproject\tsession\tlast_modified\tsize_mb\n" + "".join(
-            f"{u['kind']}\t{u['project']}\t{u['sid']}\t{time.strftime('%Y-%m-%d %H:%M', time.localtime(u['newest']))}\t"
-            f"{u['bytes'] / 1e6:.1f}\n" for u in units))
-        rc = subprocess.run(("nice", "-n", "19", "taskpolicy", "-b", "tar", "-czf", str(tgz), "-T", str(listing)),
-                            cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-        if rc == 70:  # taskpolicy cannot set background priority in some sandboxes
-            rc = subprocess.run(("nice", "-n", "19", "tar", "-czf", str(tgz), "-T", str(listing)),
-                                cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+                tar.add(home() / name, arcname=name, recursive=False)
+            except FileNotFoundError:
+                continue
+    good = set()
+    with tarfile.open(target, "r|gz") as tar:
+        for m in tar:
+            if m.isfile():
+                try:
+                    if digest(tar.extractfile(m)) == digest(open(home() / m.name, "rb")):
+                        good.add(m.name)
+                except OSError:
+                    continue
+    moved = {n for n in names if stamp(home() / n) != before[n]}
+    bad = [n for n in names if n not in good and n not in moved and not os.path.islink(home() / n)]
+    if bad:
+        raise RuntimeError(f"{len(bad)} files in {short(target)} do not match their originals; nothing was removed")
+    write_private(target.with_name(target.name.replace(".tgz", ".index.txt")), "session\tproject\tlast used\tsize\ttitle\n" + "".join(
+        f"{it['sid']}\t{it['project']}\t{time.strftime('%Y-%m-%d', time.localtime(it['newest']))}\t{size(it['bytes'])}\t{it['title']}\n"
+        for it in items))
+    return target, moved
+
+
+def retire_chats(items, archive):
+    """{id: outcome}. Archive and verify first, unless the owner said no; then the originals go to the Trash."""
+    target, moved = None, set()
+    if archive:
         try:
-            bad = verify_archive(tgz, set(files)) if rc == 0 else files
-        except (OSError, tarfile.TarError, EOFError):
-            bad = files
-        moved = {f for f in files if stamp(HOME / f) != snap[f]}  # written while archiving: its session is kept below
-        wrong = [f for f in bad if f not in moved]
-        if rc or wrong:
-            return dict(result, archive=str(tgz), status=f"stopped: tar exit {rc}, {len(wrong)} files missing from the archive "
-                                                         "or not matching it (size, sha256); originals untouched")
-        result.update(archive=str(tgz), archive_bytes=tgz.stat().st_size)
-    paths, changed = [], 0
-    live_now = set(live_sessions()) | {os.environ.get("CLAUDE_CODE_SESSION_ID", "")}
-    for u, r in zip(units, rels):
-        if ((u["kind"] == "claude" and u["sid"] in live_now)
-                or max(tree_size(p)[1] for p in u["paths"]) > u["newest"] or moved.intersection(r)):
-            changed += 1  # written since the scan: keep it
+            target, moved = pack(items)
+        except (OSError, RuntimeError, tarfile.TarError, EOFError) as e:
+            return {it["id"]: f"left alone: {e}" for it in items}
+    live, out = Guard().live, {}
+    for it in items:
+        touched = any(os.path.relpath(f, home()) in moved for f in files_under(it["paths"]))
+        if it["sid"] in live or touched or max(tree(p)[1] for p in it["paths"]) > it["newest"]:
+            out[it["id"]] = "used since the scan, left alone"
         else:
-            paths += u["paths"]
-    left = trash(paths)
-    return dict(result, skipped_changed=changed, trashed=len(paths) - len(left), failed=left[:5],
-                status="done; space returns when the Trash is emptied")
-def scratch_row(d, live, cwds, keep_paths, days, now, cwds_ok=True):
-    """One session's scratch folder (its name is the session id), with every reason to keep it."""
-    found = []
-    size, newest, files = tree_size(d, found)
-    sid = d.name
-    transcript = max((os.path.getmtime(f) for f in glob.glob(str(PROJECTS / f"*/{sid}.jsonl"))), default=0)
-    reasons = ["session live"] if sid in live else []
-    if now - newest < days * 86400:
-        reasons.append(f"changed {(now - newest) / 86400:.1f}d ago")
-    if now - transcript < days * 86400:
-        reasons.append(f"transcript written {(now - transcript) / 86400:.1f}d ago")
-    for g in (f for f in found if os.path.basename(f) == ".git"):
-        repo = os.path.dirname(g)
-        dirty = len(git("-C", repo, "status", "--porcelain", "--untracked-files=all").splitlines())
-        reasons.append(f"git {'worktree' if os.path.isfile(g) else 'repo'} inside: {os.path.relpath(repo, d)}"
-                       + (f" (dirty {dirty})" if dirty else ""))
-    if any(c and inside(c, str(d)) for c in cwds.values()):
-        reasons.append("process cwd inside")
-    if not cwds_ok:
-        reasons.append("could not check process cwds")
-    if any(os.path.basename(f) == ".sweep-keep" for f in found) or any(inside(str(d), k) or inside(k, str(d)) for k in keep_paths):
-        reasons.append("declared keep")
-    return dict(kind="session", project=d.parent.name, sid=sid, path=str(d), bytes=size, files=files,
-                age_days=round((now - newest) / 86400, 1), live=sid in live, verdict="keep" if reasons else "candidate", reasons=reasons)
-def live_starts(live):
-    """When each live session's CLI started (epoch seconds): the app makes that session's s/<number> folder at that moment."""
-    out = []
-    for f in (claude_dir() / "sessions").glob("*.json"):
-        try:
-            d = json.loads(f.read_text())
-            if d["sessionId"] in live:
-                out.append(d["startedAt"] / 1000)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+            out[it["id"]] = "could not be moved" if trash(it["paths"]) else f"archived in {short(target)}" if target else "in the Trash"
     return out
-def short_scratch_rows(folder, live, cwds, keep_paths, days, now, cwds_ok=True, self_id="", starts=None):
-    """The app's short layout, s/<number>/scratchpad. The number is not the session id, so the owner comes from the transcripts
-    that name the folder (this session's is skipped: it holds sweep's own output) and from live sessions' start times."""
-    rows, starts = [], live_starts(live) if starts is None else starts
-    dirs, named = sorted(d for d in folder.iterdir() if d.is_dir() and not d.is_symlink()), {}
-    for f in glob.glob(str(PROJECTS / "*/*.jsonl")) + glob.glob(str(PROJECTS / "*/*/subagents/*.jsonl")):
-        sid = Path(f).stem if UUID.fullmatch(Path(f).stem) else Path(f).parent.parent.name
-        if sid == self_id:
+
+
+def restore(words):
+    """Put archived chats back where they were. Files that exist are never overwritten."""
+    wanted, done = words.lower(), []
+    for archive in sorted(archive_dir().glob("*.tgz"), reverse=True):
+        index = archive.with_name(archive.name[:-4] + ".index.txt")
+        try:
+            rows = [r for r in index.read_text(errors="replace").splitlines()[1:] if wanted in r.lower()]
+        except OSError:
             continue
+        ids = {m.group() for r in rows if (m := guard.SESSION_ID.search(r))}
+        if not ids:
+            continue
+        with tarfile.open(archive) as tar:
+            for m in tar:
+                target = home() / m.name
+                ok = (m.isfile() and any(i in m.name for i in ids) and not os.path.lexists(target)
+                      and inside(target.parent, claude_dir() / "projects"))
+                if ok:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with tar.extractfile(m) as src, open(target, "xb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.utime(target, (time.time(), m.mtime))
+                    done.append(m.name)
+    sessions = sorted({m.group() for n in done if (m := guard.SESSION_ID.search(n))})
+    print(f"restored {len(sessions)} chats ({len(done)} files): {', '.join(sessions)}" if done else
+          "nothing restored: no archived chat matches, or it is already back")
+    return 0 if done else 1
+
+
+# ---------------------------------------------------------------- worth knowing (read only)
+
+def notes(g, found_repos, table=None):
+    """Things agents leave that nobody thinks to look for. Nothing here is ever cleaned by sweep; each says what to do."""
+    out = []
+
+    def note(key, text):
+        out.append(dict(id="n" + hashlib.sha256(key.encode()).hexdigest()[:7], text=text))
+
+    for repo in found_repos:
+        if any(c and inside(c, repo) for c in (*g.live.values(), *g.unrecorded)):
+            continue  # someone is on it
+        changed, _ = git(repo, "status", "--porcelain")
+        unpushed, _ = git(repo, "rev-list", "--count", "--branches", "--not", "--remotes")
+        stashes, _ = git(repo, "stash", "list")
+        remote, _ = git(repo, "remote")
+        parts = [f"{n} {what}" for n, what in ((len(changed.splitlines()), "uncommitted files"),
+                 (int(unpushed or 0) if remote else 0, "unpushed commits"), (len(stashes.splitlines()), "stashes")) if n]
+        if not remote and git(repo, "rev-parse", "-q", "--verify", "HEAD")[1]:
+            parts.append("no remote at all")
+        if parts:
+            note(f"work {repo} {parts}", f"Work that exists only on this Mac: {short(repo)} has {', '.join(parts)}.")
+
+    table = processes_now() if table is None else table
+    for pid, address in sorted(set(sockets("LISTEN")[0])):
+        if address.startswith("*:") and pid in table and known_kind(table[pid]["command"]):
+            note(f"open {address} {g.cwds.get(pid)}", f"Other devices on your network can open {process_name(table[pid]['command'], [address[2:]])} "
+                 f"({short(g.cwds.get(pid, '?'))}). Start it with a localhost host option if that is not intended.")
+
+    commands = "\n".join(p["command"] for p in table.values())
+    for name, path, tool, how in (
+            ("uv", "~/.cache/uv", "uv", "uv cache prune"), ("npm", "~/.npm/_cacache", "npm", "npm cache clean --force"),
+            ("pnpm", "~/Library/pnpm", "pnpm", "pnpm store prune"), ("pip", "~/Library/Caches/pip", "pip3", "pip3 cache purge"),
+            ("Playwright browsers", "~/Library/Caches/ms-playwright", "npx", "npx playwright uninstall --all"),
+            ("Homebrew", "~/Library/Caches/Homebrew", "brew", "brew cleanup"),
+            ("Hugging Face", "~/.cache/huggingface", "hf", "hf cache prune")):
+        folder = os.path.expanduser(path)
+        total = tree(folder)[0] if os.path.isdir(folder) else 0
+        if total >= BIG_CACHE:
+            advice = (f"Running programs use it, so wait until they are closed, then `{how}`" if folder + "/" in commands else
+                      f"`{how}` trims it; it refills when needed" if shutil.which(tool) else
+                      f"The tool itself ({tool}) is not installed any more, so nothing maintains it")
+            note(f"cache {name} {total // 5e8}", f"{name} cache: {size(total)} in {path}. {advice}.")
+
+    for folder in dict.fromkeys(worked_in()):
+        if not os.path.isdir(folder) and "/scratch-workspaces/" not in folder:
+            note(f"gone {folder}", f"{short(folder)} is gone, but Claude chats and memory still point to it. If you moved it, "
+                 "sessions there will not open until it is back.")
+
+    for f in (home() / "Library/LaunchAgents").glob("*.plist"):
         try:
-            if sid not in live and now - os.path.getmtime(f) >= days * 86400:
-                continue  # an old transcript gives no reason to keep
-            data = Path(f).read_bytes()
-        except OSError:
-            data = None  # unreadable: proves nothing, so it keeps every folder
-        for d in dirs:
-            if data is None or f"/s/{d.name}".encode() in data:
-                named.setdefault(d, set()).add(f"named in {'live' if sid in live else 'recent'} session {sid[:8]}")
-    for d in dirs:
-        row = scratch_row(d, live, cwds, keep_paths, days, now, cwds_ok)
-        row["reasons"] += sorted(named.get(d, ()))
+            with open(f, "rb") as fh:
+                job = plistlib.load(fh)
+            program = job.get("Program") or (job.get("ProgramArguments") or [""])[0]
+        except (OSError, ValueError, plistlib.InvalidFileException, AttributeError):
+            continue
+        if program.startswith("/") and (not os.path.exists(program) or program.startswith(("/tmp/", "/private/tmp/"))):
+            note(f"login {f.name}", f"Starts at login but its program is {'temporary' if os.path.exists(program) else 'gone'}: "
+                 f"{short(f)} runs {program}.")
+
+    for f in (claude_dir() / "plugins/data/codex-openai-codex/state").glob("*/jobs/*.json"):
         try:
-            if any(abs(os.stat(d).st_birthtime - t) < 300 for t in starts):
-                row["reasons"].append("made when a live session started")
-        except OSError:
-            row["reasons"].append("could not read its creation time")
-        rows.append(dict(row, verdict="keep" if row["reasons"] else "candidate"))
-    return rows
-def session_scratch(live, cwds, keep_paths, root=SCRATCH, days=3, now=None, cwds_ok=True, self_id="", starts=None):
-    """Session scratch (/private/tmp/claude-<uid>/<project>/<session-id>/), one row per session folder; anything else there
-    (bash-edit-diff/, other folders, loose files) is a 'list only' row. Listed only: the owner trashes candidates by hand."""
-    now, rows, loose = now or time.time(), [], []
+            job, quiet = json.loads(f.read_text()), g.now - f.stat().st_mtime
+            if job.get("status") in ("queued", "running") and quiet > 3600 and job.get("sessionId") not in g.live:
+                note(f"codex {job.get('id')}", f"A Codex job still says \"{job['status']}\" after {ago(quiet)} of silence: "
+                     f"{(job.get('summary') or 'no summary')[:60]}. `/codex:cancel {job.get('id')}` clears it.")
+        except (OSError, ValueError, AttributeError):
+            continue
+
+    for kind, value, name in g.stale_keeps():
+        note(f"keep {value}", f"{short(value)} is on your keep list ({name}) but does not exist" +
+             (". A project may have moved." if kind == "nomove" else ", so that line can go."))
+    hidden = set(read_json(state("hidden.json"), []))
+    return [n for n in out if n["id"] not in hidden]
+
+
+# ---------------------------------------------------------------- plan, report, clean
+
+def state(name):
+    return claude_dir() / "sweep" / name
+
+
+def read_json(path, default):
     try:
-        top = sorted(Path(root).iterdir())
-    except OSError:
-        return rows
-    for entry in top:
-        if not entry.is_dir() or entry.is_symlink():
-            loose.append(entry)
-            continue
-        if entry.name == "s":
-            rows += short_scratch_rows(entry, live, cwds, keep_paths, days, now, cwds_ok, self_id, starts)
-            continue
-        try:
-            kids = sorted(entry.iterdir()) if entry.name.startswith("-") else [entry]  # -Users-...: a project's sessions
-        except OSError:
-            kids = [entry]
-        for d in kids:
-            if d is not entry and UUID.fullmatch(d.name) and d.is_dir() and not d.is_symlink():
-                rows.append(scratch_row(d, live, cwds, keep_paths, days, now, cwds_ok))
-            else:
-                size, newest, _ = tree_size(d)
-                rows.append(dict(kind="other", path=str(d), bytes=size, age_days=round((now - newest) / 86400, 1),
-                                 verdict="list only", reasons=[]))
-    if loose:
-        sized = [tree_size(p) for p in loose]
-        rows.append(dict(kind="other", path=f"{root}/* ({len(loose)} loose files)", bytes=sum(s[0] for s in sized),
-                         age_days=round((now - max(s[1] for s in sized)) / 86400, 1), verdict="list only", reasons=[]))
-    return sorted(rows, key=lambda r: -r["bytes"])
-def storage(sizes_of_worktrees=None):
-    rows = [dict(name=name, bytes=sum(tree_size(p)[0] for p in paths if os.path.lexists(p))) for name, paths in STORAGE]
-    if sizes_of_worktrees is not None:
-        rows.append(dict(name="worktrees (app + agent + manual)", bytes=sizes_of_worktrees))
-    return rows
-def selftest():
-    assert [etime_seconds(x) for x in ("02:03", "01:02:03", "2-03:04:05")] == [123, 3723, 183845]
-    positives = ["node /x/scripts/app-server-broker.mjs serve --endpoint unix:/tmp/cxc-XXXX/broker.sock",
-                 "node /x/bin/codex app-server", "codex app-server", "codex-code-mode-host",
-                 "node /x/codex-companion.mjs task-worker",
-                 "npm exec vite --host 127.0.0.1 --port 5242", "node /x/node_modules/.bin/vite",
-                 "python -m http.server 8000"]
-    negatives = ["/Applications/Claude.app/Contents/MacOS/Claude Helper", "/usr/libexec/containermanagerd",
-                 "uv run blender-mcp"]
-    assert all(candidate(s) for s in positives), [s for s in positives if not candidate(s)]
-    assert not any(candidate(s) for s in negatives)
-    fake = parse_ps("10 1 10 2-00:00:00 1.0 1024 me node /x/scripts/app-server-broker.mjs serve\n"
-                    "11 10 10 01:00:00 0.5 512 me codex app-server\n"
-                    "12 11 10 00:30 0.0 256 me codex-code-mode-host\n")
-    assert descendants(10, fake) == [12, 11, 10]
-    print("selftest passed: etime, command matching, process tree")
-    import unittest  # fixture tests for the classification logic
-    sys.path.insert(0, str(Path(__file__).parent))
-    sys.dont_write_bytecode = True
-    result = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("test_sweep"))
-    sys.exit(0 if result.wasSuccessful() else 1)
-def remind(opt_in=False):
-    if opt_in and os.environ.get("CLAUDE_PLUGIN_OPTION_REMIND", "").lower() not in ("1", "true", "yes", "on"):
-        return
-    try:
-        data = json.loads(CACHE.read_text())
+        return json.loads(Path(path).read_text())
     except (OSError, ValueError):
-        data = {}
-    subprocess.Popen((sys.executable, "-I", __file__, "--write-cache"), stdin=subprocess.DEVNULL,
+        return default
+
+
+def look(groups=tuple(GROUPS), mine=None, days=MIN_CHAT_DAYS, extra=False):
+    """Run the collectors. One that breaks is reported as unchecked; it never looks like "nothing found"."""
+    g, items, extras, found = Guard(), [], [], None
+    jobs = dict(processes=lambda: find_processes(g), worktrees=lambda: find_worktrees(g, found), scratch=lambda: find_scratch(g, mine),
+                chats=lambda: find_chats(g, days))
+    if "worktrees" in groups or extra:
+        found = repos(g)
+    for name in groups:
+        try:
+            items += jobs[name]()
+        except Exception as e:  # noqa: BLE001 - whatever went wrong, the owner must hear that this part was not checked
+            g.unchecked.append(f"{GROUPS[name].lower()} ({type(e).__name__}: {e})")
+    if extra:
+        try:
+            extras = notes(g, found)
+        except Exception as e:  # noqa: BLE001
+            g.unchecked.append(f"the \"worth knowing\" checks ({type(e).__name__}: {e})")
+    return items, extras, list(dict.fromkeys(g.unchecked))
+
+
+def scan(args):
+    items, extras, unchecked = look(mine=args.mine, days=args.days, extra=True)
+    items.sort(key=lambda i: (list(GROUPS).index(i["group"]), ("safe", "ask", "keep").index(i["verdict"]), -i["bytes"]))
+    plan = dict(made=time.time(), mine=args.mine, days=args.days, items=items, notes=extras, unchecked=unchecked)
+    write_private(state("plan.json"), json.dumps(plan))
+    print(json.dumps(plan, indent=1) if args.json else report(plan, args.all))
+    return 0
+
+
+def report(plan, everything=False):
+    lines, items = [], plan["items"]
+    offered = [i for i in items if i["verdict"] != "keep"]
+    safe = [i for i in offered if i["verdict"] == "safe"]
+    lines.append(f"{len(safe)} safe to clean ({size(sum(i['bytes'] for i in safe))}), {len(offered) - len(safe)} to ask about "
+                 f"({size(sum(i['bytes'] for i in offered if i['verdict'] == 'ask'))}). Free disk: {size(shutil.disk_usage(home()).free)}.")
+    for group, title in GROUPS.items():
+        rows = [i for i in offered if i["group"] == group]
+        if not rows:
+            continue
+        lines += ["", f"{title}  (all safe ones: {group}:safe)" if sum(r["verdict"] == "safe" for r in rows) > 1 else title]
+        shown, last = rows if everything else rows[:15], None
+        for i in shown:
+            lines.append(f"  {i['verdict']:<4}  {i['id']}  {size(i['bytes']) + '  ' if i['bytes'] else ''}{i['title']}")
+            why = "; ".join(i["why"]) + (f" ({i['detail']})" if i.get("detail") else "")
+            if why != last:  # a reason shared by a run of rows is printed once, under the first
+                lines.append("        " + why)
+            last = why
+        if len(rows) > len(shown):
+            rest = rows[len(shown):]
+            lines.append(f"        and {len(rest)} smaller ones, {size(sum(i['bytes'] for i in rest))} (--all shows them)")
+    busy = [i for i in items if i.get("in_use")]
+    if busy:
+        lines += ["", "In use by a running session (leave these, unless the owner names one: stop ID)"]
+        lines += [f"  {i['id']}  {i['title']} ({i['detail']})" for i in busy]
+    kept = [i for i in items if i["verdict"] == "keep" and not i.get("in_use")]
+    if kept:
+        lines += ["", f"Kept, not offered: {len(kept)} ({size(sum(i['bytes'] for i in kept))})"]
+        if everything:
+            lines += [f"  {GROUPS[i['group']].lower()}: {i['title']}: {'; '.join(i['why'])}" for i in kept]
+        else:
+            reasons = {}
+            for i in kept:
+                reasons[i["why"][0].split(":")[0]] = reasons.get(i["why"][0].split(":")[0], 0) + 1
+            lines.append("  " + "; ".join(f"{n}× {why}" for why, n in sorted(reasons.items(), key=lambda x: -x[1])[:5]))
+    if plan["notes"]:
+        lines += ["", "Worth knowing (sweep never acts on these)"] + [f"  {n['id']}  {n['text']}" for n in plan["notes"]]
+    if plan["unchecked"]:
+        lines += ["", "COULD NOT CHECK (so nothing here may be called clean)"] + [f"  {u}" for u in plan["unchecked"]]
+    if not offered and not plan["unchecked"]:
+        lines += ["", "Nothing to clean."]
+    return "\n".join(lines)
+
+
+def clean(args):
+    plan = read_json(state("plan.json"), None)
+    if not plan or not 0 <= time.time() - plan["made"] < PLAN_HOURS * 3600:
+        print(f"No scan from the last {PLAN_HOURS} hours. Run scan, show the owner what it found, then clean what they pick.", file=sys.stderr)
+        return 2
+    known, picked = {i["id"]: i for i in plan["items"]}, {}
+    for token in args.ids:
+        group, _, verdict = token.partition(":")
+        if verdict == "safe" and group in GROUPS:  # exactly the safe ones the owner was shown, not whatever is safe by now
+            picked.update({i: x for i, x in known.items() if x["group"] == group and x["verdict"] == "safe"})
+        elif token in known:
+            picked[token] = known[token]
+        else:
+            print(f"{token} is not in the last scan. Nothing was cleaned.", file=sys.stderr)
+            return 2
+    fresh, _, _ = look({i["group"]: None for i in picked.values()}, plan["mine"], plan["days"])
+    fresh, done = {i["id"]: i for i in fresh}, {}
+    chats = []
+    for key, was in picked.items():
+        now = fresh.get(key)
+        news = sorted(set(reason_kinds(now)) - set(reason_kinds(was))) if now else []
+        if not now:
+            done[key] = "already gone, or changed since the scan"
+        elif now["verdict"] == "keep" and not (args.do == "stop" and now.get("in_use")):
+            done[key] = "refused: " + "; ".join(now["why"])
+        elif now["verdict"] == "ask" and news:
+            done[key] = "left alone, something new since the scan: " + "; ".join(now["why"])
+        elif now["group"] == "chats":
+            chats.append(now)
+        elif now["group"] == "processes":
+            done[key] = stop(now["members"])
+        elif (holds := [] if now.get("own") else Guard().holds(now["path"])):
+            done[key] = "refused: " + "; ".join(holds)
+        elif now["group"] == "worktrees":
+            done[key] = remove_worktree(now)
+        else:
+            done[key] = clear_scratch(now) if guard.can_trash() else "left alone: the Trash tool needs macOS 15 or later"
+    if chats:
+        done.update(retire_chats(chats, not args.no_archive) if guard.can_trash() else
+                    {c["id"]: "left alone: the Trash tool needs macOS 15 or later" for c in chats})
+    good = ("stopped", "removed", "in the Trash", "archived")
+    freed = 0
+    for key, outcome in done.items():
+        worked = outcome.startswith(good)
+        freed += picked[key]["bytes"] if worked else 0
+        print(f"{'done' if worked else 'NOT DONE'}  {key}  {picked[key]['title']}: {outcome}")
+        record(dict(when=time.strftime("%Y-%m-%d %H:%M:%S"), what=picked[key]["title"], group=picked[key]["group"],
+                    path=picked[key].get("path") or picked[key].get("paths") or picked[key].get("command"), why=picked[key]["why"],
+                    outcome=outcome))
+    print(f"\n{sum(o.startswith(good) for o in done.values())} of {len(done)} done, {size(freed)}. "
+          "Space comes back when the Trash is emptied.")
+    return 0
+
+
+def reason_kinds(it):
+    """Reasons without their numbers, so "changed 3 hours ago" turning into 4 does not look like news."""
+    return [re.sub(r"[\d.]+", "#", w) for w in it["why"]] if it["verdict"] == "ask" else []
+
+
+def record(entry):
+    """A log of what was cleaned and why, for the day someone asks where a thing went. Keeps the last 500."""
+    path = state("log.jsonl")
+    try:
+        lines = path.read_text().splitlines()[-499:]
+    except OSError:
+        lines = []
+    write_private(path, "\n".join([*lines, json.dumps(entry)]) + "\n")
+
+
+def add_keep(kind, value):
+    if kind == "port" and not value.isdigit():
+        print("port needs a number", file=sys.stderr)
+        return 2
+    if kind != "port":
+        value = os.path.realpath(os.path.expanduser(value))
+        if not os.path.lexists(value):
+            print(f"{value} does not exist, so it was not added", file=sys.stderr)
+            return 2
+    path = state("keep/never-touch.txt")
+    text = path.read_text() if path.exists() else ""
+    if f"{kind} {value}" not in text.splitlines():
+        write_private(path, text.rstrip("\n") + ("\n" if text else "") + f"{kind} {value}\n")
+    print(f"kept: {kind} {value} (in {short(path)})")
+    return 0
+
+
+def remind(opt_in):
+    """For a SessionStart hook: one line from the last scan, and a fresh scan in the background. Never slows a session down."""
+    if opt_in and os.environ.get("CLAUDE_PLUGIN_OPTION_REMIND", "").lower() not in ("1", "true", "yes", "on"):
+        return 0
+    plan = read_json(state("reminder.json"), dict(items=[], made=0))
+    subprocess.Popen((sys.executable, "-I", os.path.realpath(__file__), "--write-cache"), stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    counts = [(sum(t.get("verdict", "orphaned") == "orphaned" for t in data.get("processes", [])), "orphaned process trees"),
-              (len(data.get("broker_states", [])), "dead Codex records"),
-              (sum(w.get("verdict") == "removable" for w in data.get("worktrees", [])), "removable worktrees"),
-              (sum(t.get("verdict") == "ask" for t in data.get("processes", [])), "process trees to ask about"),
-              (sum(j.get("verdict") in ("hung", "stale") for j in data.get("codex_jobs", [])), "hung Codex jobs")]
-    parts = [f"{n} {what}" for n, what in counts if n]
-    if parts:
-        cmd = "/sweep:sweep" if os.environ.get("CLAUDE_PLUGIN_ROOT") else "/sweep"  # plugin skills are namespaced
-        line = "sweep: " + ", ".join(parts) + f" (as of last check). Run {cmd} to clean up."
-        print(json.dumps({"systemMessage": line, "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": line + f" Mention this to the user once; do not run {cmd} yourself."}}))
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--apply", action="store_true", help="kill orphaned trees, clear stale broker/lock/job records")
-    ap.add_argument("--hours", type=float, default=24, help="orphaned process age")
-    ap.add_argument("--wt-days", type=float, default=2)
-    ap.add_argument("--remove-worktrees", action="store_true")
-    ap.add_argument("--sizes", action="store_true", help="also size each worktree (du)")
-    ap.add_argument("--keep", type=int, nargs="+", action="append", default=[])
-    ap.add_argument("--kill", type=int, nargs="+", default=[], help="with --apply: also kill these 'ask owner' root pids (owner said yes)")
-    ap.add_argument("--explain", type=int, nargs="+", help="show parent chain, owner and verdict for these pids; changes nothing")
-    ap.add_argument("--days", type=float, default=MIN_TRANSCRIPT_DAYS, help=f"transcript age (never under {MIN_TRANSCRIPT_DAYS})")
-    ap.add_argument("--transcripts", choices=("archive", "trash"),
-                    help="with --apply and the owner's yes: archive (verified .tgz) or trash old transcripts")
-    ap.add_argument("--min-mb", type=float, default=100, help="smallest worktree bulk folder to list")
-    ap.add_argument("--recent-hours", type=float, default=24, help="bulk changed this recently is kept")
-    ap.add_argument("--job-hours", type=float, default=6, help="clear a hung Codex job record after this much silence")
-    ap.add_argument("--gentle", action="store_true", help="run at lowest CPU/IO priority")
-    ap.add_argument("--max-load", type=float, default=max(8, os.cpu_count() or 8),
-                    help="skip heavy scans at or above this 1-minute load (default: CPU cores, at least 8)")
-    ap.add_argument("--wait", type=float, default=30, help="seconds to wait for the load to drop")
-    ap.add_argument("--quick", action="store_true", help="skip heavy scans (storage, bulk, transcripts)")
-    ap.add_argument("--json", action="store_true")
-    ap.add_argument("--selftest", action="store_true")
-    ap.add_argument("--remind", action="store_true", help="SessionStart hook: print last cached result, refresh cache in background")
-    ap.add_argument("--opt-in", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--write-cache", action="store_true", help=argparse.SUPPRESS)
-    args = ap.parse_args()
-    os.umask(0o077)  # its cache holds process command lines and its archives hold whole chats: owner-only
-    if args.selftest:
-        selftest()
-        return
-    if args.remind:
-        remind(args.opt_in)
-        return
-    if args.explain:
-        table, cwds, live, keep = parse_ps(run(*PS)), cwd_map(), live_sessions(), read_keep()
-        for pid in args.explain:
-            print(json.dumps(explain(pid, table, cwds, live, keep) if pid in table else dict(pid=pid, error="no such process"), indent=2))
-        return
+    safe = [i for i in plan["items"] if i["verdict"] == "safe"]
+    if safe:
+        command = "/sweep:sweep" if os.environ.get("CLAUDE_PLUGIN_ROOT") else "/sweep"
+        line = f"sweep: {len(safe)} leftovers nobody needs, {size(sum(i['bytes'] for i in safe))} (last check). {command} cleans them up."
+        print(json.dumps(dict(systemMessage=line, hookSpecificOutput=dict(hookEventName="SessionStart", additionalContext=(
+            f"{line} Mention this to the user once; do not run {command} yourself.")))))
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    os.umask(0o077)  # plans and archives hold paths and whole chats
+    if "--remind" in argv or "--write-cache" in argv:  # hooks installed with sweep 1
+        argv = ["remind", *(a for a in argv if a in ("--opt-in", "--write-cache"))]
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="do", required=True)
+    p = sub.add_parser("scan")
+    p.add_argument("--mine", help="this session's scratchpad folder, so its files can be offered too")
+    p.add_argument("--days", type=float, default=MIN_CHAT_DAYS, help=f"offer chats untouched for this long (never under {MIN_CHAT_DAYS})")
+    p.add_argument("--all", action="store_true", help="show every row, and everything that was kept")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("clean")
+    p.add_argument("ids", nargs="+", metavar="ID", help="ids from the last scan, or GROUP:safe")
+    p.add_argument("--no-archive", action="store_true", help="old chats go to the Trash without an archive")
+    sub.add_parser("stop").add_argument("ids", nargs=1, metavar="ID")
+    sub.add_parser("restore").add_argument("words", nargs="+")
+    p = sub.add_parser("keep")
+    p.add_argument("kind", choices=("path", "nomove", "port"))
+    p.add_argument("value")
+    sub.add_parser("hide").add_argument("ids", nargs="+")
+    p = sub.add_parser("remind")
+    p.add_argument("--opt-in", action="store_true")
+    p.add_argument("--write-cache", action="store_true")
+    args = ap.parse_args(argv)
+    if sys.platform != "darwin":
+        print("sweep works on macOS only", file=sys.stderr)
+        return 2
+    if args.do in ("scan", "clean", "stop") or getattr(args, "write_cache", False):
+        os.nice(10)  # never compete with the owner's work
+    if args.do == "scan":
+        return scan(args)
+    if args.do in ("clean", "stop"):
+        args.no_archive = getattr(args, "no_archive", False)
+        return clean(args)
+    if args.do == "restore":
+        return restore(" ".join(args.words))
+    if args.do == "keep":
+        return add_keep(args.kind, args.value)
+    if args.do == "hide":
+        write_private(state("hidden.json"), json.dumps(sorted({*read_json(state("hidden.json"), []), *args.ids})))
+        return 0
     if args.write_cache:
-        args.apply = args.remove_worktrees = args.sizes = False
-        args.transcripts, args.quick, args.gentle = None, True, True
-    if args.gentle:
-        gentle()
-    keep = read_keep()
-    live = live_sessions()
-    self_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    table = parse_ps(run(*PS))
-    cwds, listen = cwd_map(), listeners()
-    cwds_ok = os.getpid() in cwds  # no own cwd = lsof failed
-    trees = process_sweep(table, args.hours, set(sum(args.keep, [])) | set(keep["pids"]), args.apply, cwds, keep["ports"],
-                          live, set(args.kill), keep["paths"], listen, cwds_ok)
-    kept = kept_servers(table, trees, cwds, listen)
-    for k in kept:
-        if args.apply and k["pid"] in args.kill:  # the owner said yes to stopping it
-            print(f"stopping {k['label']} pid {k['pid']} kept by {k['owner']}: {k['command']}", file=sys.stderr, flush=True)
-            k["status"] = kill_tree(k["pids"], table)
-    brokers = broker_states(args.apply)
-    jobs = codex_jobs(args.apply, args.job_hours, live)
-    skipped = "quick mode" if args.quick else busy(args.max_load, args.wait)
-    found = repos(live.values())
-    wts, extras = worktrees(found, args.wt_days, args.sizes and not skipped, args.apply, args.remove_worktrees, cwds, live,
-                            cwds_ok, keep["paths"])
-    stale = stale_keeps(keep["entries"], tcp_listening() if keep["ports"] else None)
-    bulk, units, store, archived, scratch = [], [], [], None, []
-    if not skipped:
-        checkouts = sorted({w["path"] for w in wts} | {w["repo"] for w in wts})
-        bulk = worktree_bulk(checkouts, keep["paths"], cwds, live, self_id, args.min_mb, args.recent_hours, cwds_ok)
-        scratch = session_scratch(set(live) | {self_id}, cwds, keep["paths"], cwds_ok=cwds_ok, self_id=self_id)
-        units = transcript_units(args.days, set(live) | {self_id})
-        store = storage(sum(w.get("size_mb") or 0 for w in wts) * 1048576 if args.sizes else None)
-        if args.apply and args.transcripts:
-            archived = archive_transcripts(units, args.transcripts)
-    old = sum(u["bytes"] for u in units)
-    doomed = [t for t in trees if t["status"] in (("killed",) if args.apply else ("would kill",))]
-    summary = (f"{'killed' if args.apply else 'would kill'} {len(doomed)} proven orphan trees "
-               f"({sum(t['rss_mb'] for t in doomed):.1f} MB RSS), {sum(t['status'] == 'ask owner' for t in trees)} trees to ask about, "
-               f"{len(kept)} dev servers kept because their parent is running, "
-               f"{len(brokers)} stale state files, "
-               f"{sum(j['verdict'] in ('hung', 'stale') for j in jobs)} hung Codex jobs"
-               f"{f' ({n} records cleared)' if (n := sum(j['verdict'] == 'cleared' for j in jobs)) else ''}, "
-               f"{sum(w['verdict'] in ('removable', 'removed') for w in wts)} removable worktrees" +
-               ("" if skipped else f", {gb(sum(b['bytes'] for b in bulk if b['verdict'] == 'candidate'))} worktree bulk to review, "
-                                   f"{gb(sum(s['bytes'] for s in scratch if s['verdict'] == 'candidate'))} session scratch to review, "
-                                   f"{gb(old)} transcripts older than {max(args.days, MIN_TRANSCRIPT_DAYS):g}d"))
-    data = dict(processes=trees, kept_servers=kept, broker_states=brokers, codex_jobs=jobs, worktrees=wts,
-                worktree_extras=extras, worktree_repos=[str(r) for r in found], worktree_bulk=bulk, session_scratch=scratch,
-                storage=store, keep=keep, stale_keeps=stale, heavy_skipped=skipped,
-                old_transcripts=dict(sessions=sum(u["kind"] == "claude" for u in units),
-                                     codex_files=sum(u["kind"] == "codex" for u in units), bytes=old),
-                transcript_action=archived, settings=settings(), load=round(os.getloadavg()[0], 1), summary=summary)
-    if args.write_cache:
-        CACHE.parent.mkdir(parents=True, exist_ok=True)
-        CACHE.parent.chmod(0o700)
-        tmp = CACHE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data))
-        os.replace(tmp, CACHE)
-        return
-    if args.json:
-        print(json.dumps(data, indent=2))
-        return
-    print("Processes:")
-    for t in trees:
-        print(f"  {t['status']}: {t['label']} pid {t['pid']} ({len(t['pids'])} procs, {t['rss_mb']} MB RSS, {t['cpu']}% CPU, {t['age_hours']}h) cwd={t['cwd'] or '?'}\n"
-              f"    command: {t['command']}\n    chain: {' <- '.join(t['chain'])}\n    evidence: {'; '.join(t['evidence'])}")
-    print("Dev servers kept because their parent is running (stop one only on the owner's yes: --apply --kill <pid>):")
-    for k in kept:
-        print(f"  {k['status']}: {k['label']} pid {k['pid']} ({len(k['pids'])} procs, {k['rss_mb']} MB RSS, {k['age_hours']}h)"
-              f" cwd={k['cwd'] or '?'}\n    owner: {k['owner']}\n    command: {k['command']}")
-    print("Broker states:")
-    for b in brokers:
-        print(f"  {b['status']}: {b['path']} (pid {b['pid']})")
-    print("Codex jobs (queued/running records):")
-    for j in jobs:
-        print(f"  {j['verdict']}: {j['id']} idle {j['idle_min']} min{'; turn completed' if j['turn_completed'] else ''}"
-              f"{'; no Claude session recorded' if not j['claude_session'] else ''}"
-              f" [{os.path.basename(j['workspace'] or '?')}] {j['summary']}")
-    bases = ", ".join(str(b).replace(str(HOME), "~", 1) for b in SCAN_BASES if b.is_dir()) or "no scan folders found"
-    print(f"Worktrees (scope: {len(found)} git repos in {bases} to depth 3 or holding a live session's cwd;"
-          " each repo's `git worktree list`):")
-    for w in wts:
-        print(f"  {w['verdict']}: {w['path']} [{w['branch']}; idle {w['idle_days']}d; commit {w['commit_days']}d]" +
-              (f" {w['size_mb']} MB" if w.get("size_mb") else "") + (f" ({', '.join(w['reasons'])})" if w['reasons'] else ""))
-    for e in extras:
-        print(f"  {e['kind']}: {e['path']}")
-    if skipped:
-        print(f"Heavy scans skipped ({skipped}): storage, worktree bulk, session scratch, old transcripts. Rerun later or with --gentle.")
-    else:
-        print("Storage (local scan; the app's own figures come from get_storage_usage):")
-        for r in store:
-            print(f"  {gb(r['bytes']):>9}  {r['name']}")
-        print("  Not scanned: the Cowork VM (never touched); kept-ready worktrees are the app's (get_storage_usage).")
-        print(f"Worktree bulk (gitignored, untracked, >= {args.min_mb:g} MB; list only):")
-        for b in bulk:
-            print(f"  {b['verdict']}: {gb(b['bytes'])} {b['path']} ({b['files']} files, changed {b['age_hours']}h ago)" +
-                  (f" ({', '.join(b['reasons'])})" if b['reasons'] else ""))
-        print(f"Session scratch ({SCRATCH}; list only, >= 10 MB):")
-        for s in (s for s in scratch if s["bytes"] >= 1e7):
-            print(f"  {s['verdict']}: {gb(s['bytes'])} {s['path']} (" + "; ".join(
-                [f"changed {s['age_days']}d ago"] + [r for r in s["reasons"] if not r.startswith("changed ")]) + ")")
-        small = [s for s in scratch if s["bytes"] < 1e7]
-        if small:
-            kinds = sorted({s["verdict"] for s in small})
-            print(f"  {len(small)} smaller: {gb(sum(s['bytes'] for s in small))} ("
-                  + ", ".join(f"{sum(s['verdict'] == v for s in small)} {v}" for v in kinds) + ")")
-        projects = {}
-        for u in units:
-            projects[u["project"]] = projects.get(u["project"], 0) + u["bytes"]
-        print(f"Transcripts older than {max(args.days, MIN_TRANSCRIPT_DAYS):g} days (live sessions, this one and memory/ excluded): "
-              f"{data['old_transcripts']['sessions']} Claude sessions + {data['old_transcripts']['codex_files']} Codex files, {gb(old)}")
-        for name, size in sorted(projects.items(), key=lambda kv: -kv[1])[:6]:
-            print(f"  {gb(size):>9}  {name}")
-        if archived:
-            print("Transcript action:", json.dumps(archived))
-    print(f"Keep declarations ({KEEP_DIR}): {len(keep['paths'])} paths, {sum(k == 'nomove' for k, _, _ in keep['entries'])} never move, ports {keep['ports'] or '-'}, pids {keep['pids'] or '-'}"
-          f"; {len(stale)} no longer resolve (owner reviews; sweep never edits keep files)")
-    for s in stale:
-        print(f"  stale keep: {s['kind']} {s['value']} ({s['why']}) in {s['file']}")
-    print("Settings:", json.dumps(data["settings"]["values"], separators=(",", ":")))
-    for rec in data["settings"]["recommendations"]:
-        print("  Suggest:", rec)
-    print(f"Load (1 min): {data['load']}")
-    print(summary)
+        items, _, _ = look()
+        write_private(state("reminder.json"), json.dumps(dict(made=time.time(), items=items)))
+        return 0
+    return remind(args.opt_in)
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
