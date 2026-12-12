@@ -7,15 +7,19 @@ Two kinds of reason:
   soft  nothing proves it is needed, but proof that it is not is incomplete. The owner decides.
 A check that could not run is a hard reason: an unmeasured thing is not a free thing.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import time
 import unicodedata
 
 DAY = 86400
+PLAN_HOURS = 2  # a picked id is only good while the owner can still remember what they saw
 TRASH = "/usr/bin/trash"  # ships with macOS 15 and later
 # A running Claude Code, matched on the executable, never on arguments: ".../MacOS/claude ..." or "claude ...".
 CLAUDE_EXE = re.compile(r"^(?:/(?:[^ ]| (?!-))*?/MacOS/claude(?=\s|$)|(?:\S*/)?claude(?=\s|$))")
@@ -127,6 +131,14 @@ class Guard:
 
     def _cwds(self):
         """{pid: working folder} of this user's processes."""
+        if sys.platform.startswith("linux"):
+            found = {}
+            for p in Path("/proc").glob("[0-9]*"):
+                try:
+                    found[int(p.name)] = os.readlink(p / "cwd")
+                except OSError:
+                    continue  # someone else's process
+            return found, os.getpid() in found
         out, _ = run("lsof", "-a", "-d", "cwd", "-Fpn", "-u", str(os.getuid()))
         found, pid = {}, None
         for line in out.splitlines():
@@ -259,15 +271,22 @@ def marked(path):
     return p.is_dir() and bool(find(p, {".sweep-keep"}))
 
 
-def can_trash():
-    return os.access(TRASH, os.X_OK)
+def trash_tool():
+    """The command that moves files to the Trash, or [] when this machine has none. Nothing is ever deleted instead."""
+    if os.access(TRASH, os.X_OK):
+        return [TRASH]
+    if sys.platform.startswith("linux"):
+        for name, *rest in (("gio", "trash"), ("trash-put",)):
+            if shutil.which(name):
+                return [name, *rest]
+    return []
 
 
 def trash(paths):
-    """Move paths to the macOS Trash. Returns the ones still there."""
-    paths = [str(p) for p in paths]
-    for i in range(0, len(paths), 200):
-        run(TRASH, *paths[i:i + 200], timeout=600)
+    """Move paths to the Trash. Returns the ones still there."""
+    paths, tool = [str(p) for p in paths], trash_tool()
+    for i in range(0, len(paths) if tool else 0, 200):
+        run(*tool, *paths[i:i + 200], timeout=600)
     return [p for p in paths if os.path.lexists(p)]
 
 
@@ -280,3 +299,88 @@ def write_private(path, text):
     with os.fdopen(fd, "w") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+# The scan, pick, prove again, act contract both scripts share
+
+def item(group, identity, verdict, title, why, **more):
+    """One thing that could be cleaned. The id comes from what it is, so a later scan cannot give it to something else."""
+    key = hashlib.sha256(f"{group}|{identity}".encode()).hexdigest()[:7]
+    return dict(id=group[0] + key, group=group, verdict=verdict, title=title, why=list(why), bytes=more.pop("bytes", 0), **more)
+
+
+def judge(hard, soft, proof):
+    """(verdict, reasons): hard reasons win, then soft ones, and only proof with neither is safe."""
+    return ("keep", hard) if hard else ("ask", soft) if soft else ("safe", proof)
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def load_plan(path):
+    """The last scan, if the owner can still remember what it showed."""
+    plan = read_json(path, None)
+    return plan if plan and 0 <= time.time() - plan["made"] < PLAN_HOURS * 3600 else None
+
+
+def pick(plan, ids):
+    """({id: item} for what the owner picked, the first id nobody showed them). GROUP:safe means the safe ones they were shown,
+    not whatever is safe by now."""
+    known, picked = {i["id"]: i for i in plan["items"]}, {}
+    for token in ids:
+        group, _, verdict = token.partition(":")
+        if verdict == "safe" and any(i["group"] == group for i in known.values()):
+            picked.update({k: i for k, i in known.items() if i["group"] == group and i["verdict"] == "safe"})
+        elif token in known:
+            picked[token] = known[token]
+        else:
+            return {}, token
+    return picked, None
+
+
+def objection(was, now):
+    """Why a picked item must be left alone after all, or ''. was is what the owner saw, now is a fresh look."""
+    if not now:
+        return "already gone, or changed since the scan"
+    if now["verdict"] == "keep":
+        return "refused: " + "; ".join(now["why"])
+    if now["verdict"] == "ask" and set(reason_kinds(now)) - set(reason_kinds(was)):
+        return "left alone, something new since the scan: " + "; ".join(now["why"])
+    return ""
+
+
+def reason_kinds(it):
+    """Reasons without their numbers, so "changed 3 hours ago" turning into 4 does not look like news."""
+    return [re.sub(r"[\d.]+", "#", w) for w in it["why"]] if it["verdict"] == "ask" else []
+
+
+def record(path, entry):
+    """A log of what was cleaned and why, for the day someone asks where a thing went. Keeps the last 500."""
+    try:
+        lines = path.read_text().splitlines()[-499:]
+    except OSError:
+        lines = []
+    write_private(path, "\n".join([*lines, json.dumps(entry)]) + "\n")
+
+
+# Where Claude has worked
+
+def worked_in():
+    """Folders Claude has worked in, read from the chats themselves (project folder names cannot be turned back into paths)."""
+    out = []
+    for project in (claude_dir() / "projects").glob("*"):
+        newest = sorted(project.glob("*.jsonl"), key=lambda f: f.stat().st_mtime if f.exists() else 0)[-3:]
+        for f in reversed(newest):
+            try:
+                with open(f, errors="replace") as lines:
+                    folder = next((m[1] for _, line in zip(range(400), lines) if (m := re.search(r'"cwd":"((?:[^"\\]|\\.)*)"', line))), None)
+            except OSError:
+                continue
+            if folder:
+                out.append(json.loads(f'"{folder}"'))
+                break
+    return out

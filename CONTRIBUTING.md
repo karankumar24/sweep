@@ -7,15 +7,15 @@ Thanks for looking. sweep kills processes and moves files to the Trash, so the b
 You need macOS and Python 3.9 or newer.
 
 ```
-python3 -I skills/sweep/sweep.py --selftest
+python3 -I tests/test_sweep.py
 ```
 
-The tests build fake process tables, worktrees and transcript folders in a temp directory. They never touch your real processes or files. CI runs the same command on macOS with Python 3.9 and 3.13.
+The tests run in a throwaway home folder with a stand-in Trash. They can only see processes they started themselves, and any attempt to signal another one fails the test. Keep it that way: a fake home folder hides your files, not your running programs. CI runs the same command on macOS with Python 3.9 and 3.13.
 
-To see what sweep would do on your own machine, run it without `--apply`. It changes nothing:
+To see what sweep finds on your own machine (this changes nothing):
 
 ```
-python3 -I skills/sweep/sweep.py --quick
+python3 -I skills/sweep/sweep.py scan --all
 ```
 
 ## What fits
@@ -27,12 +27,13 @@ python3 -I skills/sweep/sweep.py --quick
 ## What doesn't
 
 - Anything that acts on a name, a pattern or an age alone. Every removal needs proof the code checks, and a re-check right before acting.
-- New dependencies. sweep is one Python file that uses the standard library and macOS's own tools.
+- New dependencies. sweep is Python's standard library and macOS's own tools.
+- A way around a refusal. `clean` has no force flag on purpose.
 - Linux or Windows support bolted on. It would need its own process and trash rules; open an issue first.
 
 ## Style
 
-Match what is there. Comments say why, in a line or two. Every rule that protects something gets a test named after what it protects. Keep user-facing text plain.
+`guard.py` decides what must not be touched, and [declutter](https://github.com/karankumar24/declutter) ships the same file, so a change here goes there too. Match what is there. Comments say why, in a line or two. Every rule that protects something gets a test named after what it protects. Keep user-facing text plain.
 
 ## Security
 

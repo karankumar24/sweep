@@ -2,36 +2,28 @@
 
 ## What sweep does on your machine
 
-sweep runs locally and makes no network calls. It reads:
+sweep runs locally and makes no network calls. A scan reads:
 
-- the process list (`ps`, including each process's environment for `CLAUDE_PID`), open ports and working directories (`lsof`, `netstat`)
-- git state of repos under the folders it scans and the repos live sessions are in
-- the text of live and recent Claude Code transcripts, only to see which session a scratch or bulk folder belongs to
-- sizes and modification times under `~/.claude`, `~/.codex`, the Claude app's support folder and Claude Code's session scratch
+- the process list (`ps`, including each process's environment for `CLAUDE_PID`), open ports and working folders (`lsof`)
+- git state of repos where Claude has worked, plus `~/dev`, `~/code`, `~/projects` and `~/src`
+- the text of running and recent Claude Code chats, to see which files and folders a session still talks about
+- names, sizes and dates under `~/.claude`, `~/.codex`, Claude Code's temporary folder, a few tool caches and `~/Library/LaunchAgents`, and the desktop app's session titles
 
-It writes:
+It writes `~/.claude/sweep/` (the last scan, a log of what was cleaned, your keep list) and, when you archive chats, `~/Archives/claude-chats/`. Both are readable only by you.
 
-- `~/.claude/sweep/last.json`, its last scan, only when the optional startup reminder is on (process commands and paths on your machine)
-- `~/Archives/claude-chats/`, only when you approve archiving old transcripts
+Only `clean` and `stop` change anything else, and only for ids from a scan less than 2 hours old:
 
-Its folder and the files it writes (scan cache, archives) are readable only by you.
+- SIGTERM, then SIGKILL, to processes whose pid, start time and command still match the scan
+- `git worktree remove`, never with `--force`
+- moving files to the Trash with `/usr/bin/trash`. It never runs `rm`
 
-It changes things only with `--apply`:
+## What it refuses
 
-- sends SIGTERM, then SIGKILL, to process trees it proved orphaned, or that you said yes to
-- marks a hung Codex job record as failed, and deletes stale Codex broker state files whose process is gone
-- runs `git worktree remove` (never `--force`) on worktrees you approved
-- moves files to the Trash with `/usr/bin/trash`. It never runs `rm` on your files.
-
-Claude adds a line to `~/.claude/sweep/keep/never-touch.txt` when you say something is off limits. Git repos and folders with Claude sessions are never moved.
-
-## What it never touches
-
-The Claude app's data folder and VM, installed Claude Code versions, your global Claude Code settings, Claude's memory folders, or live sessions' transcripts. Processes, worktrees, worktree bulk and session scratch covered by a keep declaration or `.sweep-keep` are always kept.
+Anything a running session started, works in or names; anything on your keep list or marked `.sweep-keep`; uncommitted or unpushed work; your home folder; and anything a check could not cover. `clean` has no flag that overrides this. The Claude app's data folder and virtual machine, installed Claude Code versions, settings and Claude's memory are never offered.
 
 ## Limits
 
-The kill, job-record and worktree rules are enforced by the script, with a re-check right before each action. Asking you before trashing files is an instruction to Claude in SKILL.md, and Claude follows it the way it follows any prompt. Read each question before you answer it.
+The script enforces all of the above. Asking you before `clean` runs is an instruction to Claude in SKILL.md, backed by Claude Code's own permission prompt: the skill pre-approves only `scan`. If you allow every Bash command without prompts, read what Claude shows you before you answer.
 
 ## Reporting a vulnerability
 

@@ -18,7 +18,7 @@ Run `S scan --mine "<your scratchpad folder>"`. This changes nothing. Leave `--m
 - **In use by a running session**: not leftovers. Leave them out of your question. If the user names one to stop, confirm that one, then `S stop ID`.
 - **COULD NOT CHECK**: say so. Don't call the Mac clean.
 
-If the user put something off limits, now or earlier in this session, run `S keep path "<folder>"` first, then scan. Use `keep nomove` for a project folder that may be cleaned inside but must not move.
+If the user put a folder off limits for good, run `S keep path "<folder>"` first, then scan (`keep nomove` for a project that may be cleaned inside but must not move). For "I still use that one", just leave it out.
 
 ## 2. Ask once
 
@@ -28,7 +28,7 @@ Otherwise ask one AskUserQuestion, multi-select, one option per group (or per it
 
 Where things go: files to the Trash; worktrees are removed and their branches stay; old chats into one verified archive in `~/Archives/claude-chats`, then the originals to the Trash. For old chats in the app's Archived list, say that they would open without their history until restored.
 
-Words like "only what isn't needed" narrow a pick: pass only the safe ids from it, and say which you held back.
+If the user already said "only what isn't needed", offer only the safe ones and mention the rest in a line. If they say it while picking, pass only the safe ids from their pick and say what you held back.
 
 ## 3. Clean
 

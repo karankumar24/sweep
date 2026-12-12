@@ -34,6 +34,6 @@ jobs:
         run: |
           PY=$([ "${{ matrix.python }}" = system ] && echo /usr/bin/python3 || echo python)
           "$PY" --version
-          "$PY" -I skills/sweep/sweep.py --selftest
+          SWEEP_REAL_TRASH=1 "$PY" -I tests/test_sweep.py
       - name: Manifests parse
         run: python3 -c "import json; [json.load(open(p)) for p in ('.claude-plugin/marketplace.json', '.claude-plugin/plugin.json', 'hooks/hooks.json')]"

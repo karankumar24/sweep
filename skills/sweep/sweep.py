@@ -30,9 +30,10 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # python3 -I leaves the script's own folder out
 import guard  # noqa: E402
-from guard import DAY, Guard, ago, claude_dir, git, home, inside, run, short, size, trash, tree, write_private  # noqa: E402
+from guard import (  # noqa: E402
+    DAY, PLAN_HOURS, Guard, ago, claude_dir, git, home, inside, item, judge, objection, read_json, run, short, size, trash, tree,
+    worked_in, write_private)
 
-PLAN_HOURS = 2        # a picked id is only good while the owner can still remember what they saw
 OLD_PROCESS = 24      # hours; a younger orphan may be about to be picked up again
 QUIET_SCRATCH = 3     # days without a change before scratch counts as finished
 MIN_CHAT_DAYS = 7     # chats younger than this are never offered
@@ -50,17 +51,6 @@ AWAKE = re.compile(r"^(?:/usr/bin/)?caffeinate\b")
 SYSTEM = ("/System/", "/usr/libexec/", "/usr/sbin/", "/Applications/", "/Library/")
 SHELL_CALL = "/shell-snapshots/"  # the shell that wraps one Bash call of a Claude session
 CLAUDE_APP = re.compile(r"Claude\.app/Contents/(?:MacOS|Helpers|Frameworks)/")
-
-
-def item(group, identity, verdict, title, why, **more):
-    """One thing that could be cleaned. The id comes from what it is, so a later scan cannot give it to something else."""
-    key = hashlib.sha256(f"{group}|{identity}".encode()).hexdigest()[:7]
-    return dict(id=group[0] + key, group=group, verdict=verdict, title=title, why=list(why), bytes=more.pop("bytes", 0), **more)
-
-
-def judge(hard, soft, proof):
-    """(verdict, reasons): hard reasons win, then soft ones, and only proof with neither is safe."""
-    return ("keep", hard) if hard else ("ask", soft) if soft else ("safe", proof)
 
 
 # ---------------------------------------------------------------- processes
@@ -270,23 +260,6 @@ def stop(members, grace=3.0):
 
 
 # ---------------------------------------------------------------- git worktrees
-
-def worked_in():
-    """Folders Claude has worked in, read from the chats themselves (project folder names cannot be turned back into paths)."""
-    out = []
-    for project in (claude_dir() / "projects").glob("*"):
-        newest = sorted(project.glob("*.jsonl"), key=lambda f: f.stat().st_mtime if f.exists() else 0)[-3:]
-        for f in reversed(newest):
-            try:
-                with open(f, errors="replace") as lines:
-                    folder = next((m[1] for _, line in zip(range(400), lines) if (m := re.search(r'"cwd":"((?:[^"\\]|\\.)*)"', line))), None)
-            except OSError:
-                continue
-            if folder:
-                out.append(json.loads(f'"{folder}"'))
-                break
-    return out
-
 
 def repos(g):
     """Main checkouts: where Claude worked, where sessions run, and the usual code folders to depth 3.
@@ -700,13 +673,6 @@ def state(name):
     return claude_dir() / "sweep" / name
 
 
-def read_json(path, default):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return default
-
-
 def look(groups=tuple(GROUPS), mine=None, days=MIN_CHAT_DAYS, extra=False):
     """Run the collectors. One that breaks is reported as unchecked; it never looks like "nothing found"."""
     g, items, extras, found = Guard(), [], [], None
@@ -781,72 +747,47 @@ def report(plan, everything=False):
 
 
 def clean(args):
-    plan = read_json(state("plan.json"), None)
-    if not plan or not 0 <= time.time() - plan["made"] < PLAN_HOURS * 3600:
+    plan = guard.load_plan(state("plan.json"))
+    if not plan:
         print(f"No scan from the last {PLAN_HOURS} hours. Run scan, show the owner what it found, then clean what they pick.", file=sys.stderr)
         return 2
-    known, picked = {i["id"]: i for i in plan["items"]}, {}
-    for token in args.ids:
-        group, _, verdict = token.partition(":")
-        if verdict == "safe" and group in GROUPS:  # exactly the safe ones the owner was shown, not whatever is safe by now
-            picked.update({i: x for i, x in known.items() if x["group"] == group and x["verdict"] == "safe"})
-        elif token in known:
-            picked[token] = known[token]
-        else:
-            print(f"{token} is not in the last scan. Nothing was cleaned.", file=sys.stderr)
-            return 2
+    picked, stranger = guard.pick(plan, args.ids)
+    if stranger:
+        print(f"{stranger} is not in the last scan. Nothing was cleaned.", file=sys.stderr)
+        return 2
     fresh, _, _ = look({i["group"]: None for i in picked.values()}, plan["mine"], plan["days"])
-    fresh, done = {i["id"]: i for i in fresh}, {}
-    chats = []
+    fresh, done, chats, trashable = {i["id"]: i for i in fresh}, {}, [], bool(guard.trash_tool())
     for key, was in picked.items():
         now = fresh.get(key)
-        news = sorted(set(reason_kinds(now)) - set(reason_kinds(was))) if now else []
-        if not now:
-            done[key] = "already gone, or changed since the scan"
-        elif now["verdict"] == "keep" and not (args.do == "stop" and now.get("in_use")):
-            done[key] = "refused: " + "; ".join(now["why"])
-        elif now["verdict"] == "ask" and news:
-            done[key] = "left alone, something new since the scan: " + "; ".join(now["why"])
-        elif now["group"] == "chats":
-            chats.append(now)
+        stopping = args.do == "stop" and now and now.get("in_use")  # the one thing clean refuses and stop is for
+        if args.do == "stop" and was["group"] != "processes":
+            done[key] = "left alone: stop is only for programs"
+        elif not stopping and (no := objection(was, now)):
+            done[key] = no
         elif now["group"] == "processes":
             done[key] = stop(now["members"])
+        elif now["group"] != "worktrees" and not trashable:
+            done[key] = "left alone: the Trash tool needs macOS 15 or later"
+        elif now["group"] == "chats":
+            chats.append(now)
         elif (holds := [] if now.get("own") else Guard().holds(now["path"])):
             done[key] = "refused: " + "; ".join(holds)
-        elif now["group"] == "worktrees":
-            done[key] = remove_worktree(now)
         else:
-            done[key] = clear_scratch(now) if guard.can_trash() else "left alone: the Trash tool needs macOS 15 or later"
+            done[key] = remove_worktree(now) if now["group"] == "worktrees" else clear_scratch(now)
     if chats:
-        done.update(retire_chats(chats, not args.no_archive) if guard.can_trash() else
-                    {c["id"]: "left alone: the Trash tool needs macOS 15 or later" for c in chats})
+        done.update(retire_chats(chats, not args.no_archive))
     good = ("stopped", "removed", "in the Trash", "archived")
     freed = 0
     for key, outcome in done.items():
         worked = outcome.startswith(good)
         freed += picked[key]["bytes"] if worked else 0
         print(f"{'done' if worked else 'NOT DONE'}  {key}  {picked[key]['title']}: {outcome}")
-        record(dict(when=time.strftime("%Y-%m-%d %H:%M:%S"), what=picked[key]["title"], group=picked[key]["group"],
+        guard.record(state("log.jsonl"), dict(when=time.strftime("%Y-%m-%d %H:%M:%S"), what=picked[key]["title"], group=picked[key]["group"],
                     path=picked[key].get("path") or picked[key].get("paths") or picked[key].get("command"), why=picked[key]["why"],
                     outcome=outcome))
     print(f"\n{sum(o.startswith(good) for o in done.values())} of {len(done)} done, {size(freed)}. "
           "Space comes back when the Trash is emptied.")
     return 0
-
-
-def reason_kinds(it):
-    """Reasons without their numbers, so "changed 3 hours ago" turning into 4 does not look like news."""
-    return [re.sub(r"[\d.]+", "#", w) for w in it["why"]] if it["verdict"] == "ask" else []
-
-
-def record(entry):
-    """A log of what was cleaned and why, for the day someone asks where a thing went. Keeps the last 500."""
-    path = state("log.jsonl")
-    try:
-        lines = path.read_text().splitlines()[-499:]
-    except OSError:
-        lines = []
-    write_private(path, "\n".join([*lines, json.dumps(entry)]) + "\n")
 
 
 def add_keep(kind, value):
