@@ -7,7 +7,6 @@ sweep runs locally and makes no network calls. It reads:
 - the process list (`ps`, including each process's environment for `CLAUDE_PID`), open ports and working directories (`lsof`, `netstat`)
 - git state of repos under the folders it scans and the repos live sessions are in
 - the text of live and recent Claude Code transcripts, only to see which session a scratch or bulk folder belongs to
-- names at the top level of Downloads, Desktop, Documents and Movies, when Claude tidies loose files
 - sizes and modification times under `~/.claude`, `~/.codex`, the Claude app's support folder and Claude Code's session scratch
 
 It writes:
@@ -24,7 +23,7 @@ It changes things only with `--apply`:
 - runs `git worktree remove` (never `--force`) on worktrees you approved
 - moves files to the Trash with `/usr/bin/trash`. It never runs `rm` on your files.
 
-When you approve it, Claude also files loose files from those home folders into other folders with `mv -n`, which never overwrites, and adds a line to `~/.claude/sweep/keep/never-touch.txt` when you say something is off limits. Git repos and folders with Claude sessions are never moved.
+Claude adds a line to `~/.claude/sweep/keep/never-touch.txt` when you say something is off limits. Git repos and folders with Claude sessions are never moved.
 
 ## What it never touches
 
