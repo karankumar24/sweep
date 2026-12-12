@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "sweep",
-      "description": "Finds orphaned dev servers, headless browsers, merged worktrees, old session scratch, small project leftovers and old transcripts left by Claude Code and Codex, and tidies loose files. Kills only proven orphans, never moves projects and asks about everything else. macOS only.",
+      "description": "Finds orphaned dev servers, headless browsers, merged worktrees, old session scratch, small project leftovers and old transcripts left by Claude Code and Codex. Kills only proven orphans, never moves projects and asks about everything else. macOS only.",
       "source": "./",
       "category": "productivity",
       "homepage": "https://github.com/karankumar24/sweep",
