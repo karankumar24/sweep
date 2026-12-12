@@ -9,7 +9,6 @@ The [README](../README.md) covers what sweep does and how to install it. This pa
 - **Worktrees** whose branch is merged and pushed, with nothing unsaved in them.
 - **Build output inside worktrees** that git ignores: screenshots, caches, `node_modules`-sized folders.
 - **Temporary session folders** Claude Code leaves in `/private/tmp`, including the desktop app's numbered ones (`claude-501/s/<number>`). sweep works out which session owns a numbered folder from the chat logs that name it and from when running sessions started.
-- **Small leftovers inside projects:** screenshots, old builds and reports that git ignores and that no tracked file, handoff or memory mentions. Projects with a running session are skipped.
 - **Chat logs** older than a week, from Claude Code and Codex.
 - In the Claude desktop app, also the app's storage breakdown and sessions you haven't touched in two days (archiving is reversible).
 
