@@ -1,7 +1,7 @@
 {
   "name": "sweep",
-  "version": "1.0.2",
-  "description": "Finds orphaned dev servers, headless browsers, merged worktrees, old session scratch and old transcripts left by Claude Code and Codex. Kills only proven orphans and asks about everything else. macOS only.",
+  "version": "1.1.0",
+  "description": "Finds orphaned dev servers, headless browsers, merged worktrees, old session scratch, small project leftovers and old transcripts left by Claude Code and Codex, and tidies loose files. Kills only proven orphans, never moves projects and asks about everything else. macOS only.",
   "author": {
     "name": "Karan Kumar",
     "url": "https://github.com/karankumar24"

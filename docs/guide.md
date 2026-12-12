@@ -8,7 +8,9 @@ The [README](../README.md) covers what sweep does and how to install it. This pa
 - **Codex job records** stuck as "running" after the session that started them ended.
 - **Worktrees** whose branch is merged and pushed, with nothing unsaved in them.
 - **Build output inside worktrees** that git ignores: screenshots, caches, `node_modules`-sized folders.
-- **Temporary session folders** Claude Code leaves in `/private/tmp`.
+- **Temporary session folders** Claude Code leaves in `/private/tmp`, including the desktop app's numbered ones (`claude-501/s/<number>`). sweep works out which session owns a numbered folder from the chat logs that name it and from when running sessions started.
+- **Small leftovers inside projects:** screenshots, old builds and reports that git ignores and that no tracked file, handoff or memory mentions. Projects with a running session are skipped.
+- **Loose files** at the top level of Downloads, Desktop, Documents and Movies. Only exact duplicates can go to the Trash; everything else is filed into a folder.
 - **Chat logs** older than a week, from Claude Code and Codex.
 - In the Claude desktop app, also the app's storage breakdown and sessions you haven't touched in two days (archiving is reversible).
 
@@ -40,7 +42,10 @@ To make sweep leave something alone:
 port 5266
 pid 1234
 path ~/code/demo
+nomove ~/code/shop
 ```
+
+`path` protects everything inside the folder. `nomove` protects only where the folder is: sweep never moves or renames it, but can still offer leftovers inside it. Git repos and folders with Claude sessions are treated as `nomove` even when they aren't listed.
 
 sweep also keeps anything git tracks, folders changed in the last 24 hours, and folders a running process or session is using. It lists keep entries that no longer point at anything, but never edits your keep files.
 
@@ -77,7 +82,7 @@ Transcripts older than 7 days: 214 Claude sessions + 96 Codex files, 1.8 GB
 
 ## Where it looks for repos
 
-`~/dev`, `~/code`, `~/projects`, `~/src`, `~/Desktop` and `~/Downloads` (three folders deep), plus every repo a running session is using. To use other folders:
+`~/dev`, `~/code`, `~/projects`, `~/src`, `~/Desktop`, `~/Downloads`, `~/Documents` and `~/IdeaProjects` (three folders deep), plus every repo a running session is using. To use other folders:
 
 ```bash
 export SWEEP_SCAN_DIRS=~/work:~/oss

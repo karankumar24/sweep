@@ -343,6 +343,12 @@ class Keep(Base):
         self.assertEqual(keep["pids"], [42])
         self.assertEqual(keep["paths"], [os.path.realpath(os.path.expanduser("~/x/shots/tmp/lead14"))])
 
+    def test_nomove_protects_the_location_only(self):
+        (self.tmp / "never.txt").write_text(f"nomove {self.tmp}\nnomove {self.tmp / 'gone'}\n")
+        keep = sweep.read_keep(self.tmp)
+        self.assertEqual(keep["paths"], [])  # leftovers inside may still be swept
+        self.assertEqual([(s["kind"], s["why"]) for s in sweep.stale_keeps(keep["entries"], None)], [("nomove", "missing")])
+
     def test_broker_rechecks_record_and_pid_before_unlink(self):
         sweep.BROKER_ROOT = self.tmp / "brokers"
         record = sweep.BROKER_ROOT / "one/broker.json"
@@ -581,6 +587,28 @@ class Scratch(Base):
         self.assertTrue(any(r.startswith("transcript written 1.0d") for r in got[names["talked"]]["reasons"]))
         self.assertEqual({got[k]["verdict"] for k in ("bash-edit-diff", "not-a-session", "*")}, {"list only"})
         self.assertTrue((proj / names["old"] / "scratchpad/out.png").exists())  # listing never deletes
+
+    def test_short_layout_finds_its_owner(self):  # s/<number>/scratchpad: the number is not the session id
+        root, sweep.PROJECTS = self.tmp / "claude-501", self.tmp / "projects"
+        names = dict(old="101", livetalk="102", recent="103", selfonly="104", fresh="105", declared="106")
+        for n in names.values():
+            touch(root / "s" / n / "scratchpad/out.png", size=1000)
+        for who, n in ((U(1), "102"), (U(2), "103"), (U(3), "104")):
+            f = sweep.PROJECTS / f"-p/{who}.jsonl"
+            touch(f)
+            f.write_text(f"/private/tmp/claude-501/s/{n}/scratchpad/out.png")
+        os.utime(sweep.PROJECTS / f"-p/{U(1)}.jsonl", (time.time() - 9 * DAY,) * 2)  # live but long idle: still its owner
+        for k, n in names.items():
+            if k != "fresh":
+                age_tree(root / "s" / n, 5 * DAY)
+        args = ({U(1), U(3)}, {}, [str(root / "s/106")])
+        got = {Path(r["path"]).name: r for r in sweep.session_scratch(*args, root=root, self_id=U(3), starts=[])}
+        self.assertEqual({k: got[n]["verdict"] for k, n in names.items()},
+                         dict(old="candidate", livetalk="keep", recent="keep", selfonly="candidate", fresh="keep", declared="keep"))
+        born = os.stat(root / "s/101").st_birthtime
+        got = {Path(r["path"]).name: r for r in sweep.session_scratch(*args, root=root, self_id=U(3), starts=[born - 60])}
+        self.assertEqual(got["101"]["verdict"], "keep")  # unused folder of a session that is still open
+        self.assertTrue((root / "s/101/scratchpad/out.png").exists())
 
     def test_storage_splits_scratch(self):  # item 15
         names = [n for n, _ in sweep.STORAGE]

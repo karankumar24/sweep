@@ -20,7 +20,7 @@ HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser()  # Claude Code's config dir
 STATE = CLAUDE / "sweep"  # outside the install folder, which a plugin update replaces
 CACHE = STATE / "last.json"
-KEEP_DIR = STATE / "keep"  # sessions declare needs here: lines "path /abs", "port 5266", "pid 123"
+KEEP_DIR = STATE / "keep"  # lines "path /abs", "port 5266", "pid 123"; "nomove /abs" = never move or rename, but its leftovers may be swept
 BROKER_ROOT = CLAUDE / "plugins/data/codex-openai-codex/state"
 PROJECTS = CLAUDE / "projects"
 CODEX_SESSIONS = HOME / ".codex/sessions"
@@ -29,7 +29,7 @@ ARCHIVE_DIR = HOME / "Archives/claude-chats"
 SCRATCH = Path("/private/tmp") / f"claude-{os.getuid()}"  # Claude Code session scratch: <project>/<session-id>/
 # Where to look for git repos (to depth 3), besides the repos live sessions are in. SWEEP_SCAN_DIRS=dir1:dir2 replaces these.
 SCAN_BASES = tuple(Path(os.path.expanduser(d)) for d in os.environ.get("SWEEP_SCAN_DIRS", "").split(":") if d) or tuple(
-    HOME / d for d in ("dev", "code", "projects", "src", "Desktop", "Downloads"))
+    HOME / d for d in ("dev", "code", "projects", "src", "Desktop", "Downloads", "Documents", "IdeaProjects"))
 MIN_TRANSCRIPT_DAYS = 7
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PS = ("ps", "-axwwo", "pid=,ppid=,pgid=,etime=,%cpu=,rss=,user=,lstart=,command=")
@@ -552,6 +552,8 @@ def read_keep(folder=KEEP_DIR):
             if kind == "path" and value:
                 paths.append(os.path.realpath(os.path.expanduser(value)))
                 entries.append((kind, paths[-1], str(f)))
+            elif kind == "nomove" and value:  # protects the location only, so it is not added to paths
+                entries.append((kind, os.path.realpath(os.path.expanduser(value)), str(f)))
             elif kind in ("port", "pid") and value.isdigit():
                 (kept_ports if kind == "port" else pids).add(int(value))
                 entries.append((kind, value, str(f)))
@@ -569,7 +571,7 @@ def stale_keeps(entries, listening):
     out = []
     for k, v, f in entries:
         why = ("process gone" if k == "pid" and not alive(int(v)) else "nothing listening" if k == "port" and listening is not None
-               and v not in listening else "missing" if k == "path" and not os.path.lexists(v) else "")
+               and v not in listening else "missing" if k in ("path", "nomove") and not os.path.lexists(v) else "")
         if why:
             out.append(dict(kind=k, value=v, file=f, why=why))
     return out
@@ -883,7 +885,46 @@ def scratch_row(d, live, cwds, keep_paths, days, now, cwds_ok=True):
         reasons.append("declared keep")
     return dict(kind="session", project=d.parent.name, sid=sid, path=str(d), bytes=size, files=files,
                 age_days=round((now - newest) / 86400, 1), live=sid in live, verdict="keep" if reasons else "candidate", reasons=reasons)
-def session_scratch(live, cwds, keep_paths, root=SCRATCH, days=3, now=None, cwds_ok=True):
+def live_starts(live):
+    """When each live session's CLI started (epoch seconds): the app makes that session's s/<number> folder at that moment."""
+    out = []
+    for f in (claude_dir() / "sessions").glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+            if d["sessionId"] in live:
+                out.append(d["startedAt"] / 1000)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return out
+def short_scratch_rows(folder, live, cwds, keep_paths, days, now, cwds_ok=True, self_id="", starts=None):
+    """The app's short layout, s/<number>/scratchpad. The number is not the session id, so the owner comes from the transcripts
+    that name the folder (this session's is skipped: it holds sweep's own output) and from live sessions' start times."""
+    rows, starts = [], live_starts(live) if starts is None else starts
+    dirs, named = sorted(d for d in folder.iterdir() if d.is_dir() and not d.is_symlink()), {}
+    for f in glob.glob(str(PROJECTS / "*/*.jsonl")) + glob.glob(str(PROJECTS / "*/*/subagents/*.jsonl")):
+        sid = Path(f).stem if UUID.fullmatch(Path(f).stem) else Path(f).parent.parent.name
+        if sid == self_id:
+            continue
+        try:
+            if sid not in live and now - os.path.getmtime(f) >= days * 86400:
+                continue  # an old transcript gives no reason to keep
+            data = Path(f).read_bytes()
+        except OSError:
+            data = None  # unreadable: proves nothing, so it keeps every folder
+        for d in dirs:
+            if data is None or f"/s/{d.name}".encode() in data:
+                named.setdefault(d, set()).add(f"named in {'live' if sid in live else 'recent'} session {sid[:8]}")
+    for d in dirs:
+        row = scratch_row(d, live, cwds, keep_paths, days, now, cwds_ok)
+        row["reasons"] += sorted(named.get(d, ()))
+        try:
+            if any(abs(os.stat(d).st_birthtime - t) < 300 for t in starts):
+                row["reasons"].append("made when a live session started")
+        except OSError:
+            row["reasons"].append("could not read its creation time")
+        rows.append(dict(row, verdict="keep" if row["reasons"] else "candidate"))
+    return rows
+def session_scratch(live, cwds, keep_paths, root=SCRATCH, days=3, now=None, cwds_ok=True, self_id="", starts=None):
     """Session scratch (/private/tmp/claude-<uid>/<project>/<session-id>/), one row per session folder; anything else there
     (bash-edit-diff/, other folders, loose files) is a 'list only' row. Listed only: the owner trashes candidates by hand."""
     now, rows, loose = now or time.time(), [], []
@@ -894,6 +935,9 @@ def session_scratch(live, cwds, keep_paths, root=SCRATCH, days=3, now=None, cwds
     for entry in top:
         if not entry.is_dir() or entry.is_symlink():
             loose.append(entry)
+            continue
+        if entry.name == "s":
+            rows += short_scratch_rows(entry, live, cwds, keep_paths, days, now, cwds_ok, self_id, starts)
             continue
         try:
             kids = sorted(entry.iterdir()) if entry.name.startswith("-") else [entry]  # -Users-...: a project's sessions
@@ -1026,7 +1070,7 @@ def main():
     if not skipped:
         checkouts = sorted({w["path"] for w in wts} | {w["repo"] for w in wts})
         bulk = worktree_bulk(checkouts, keep["paths"], cwds, live, self_id, args.min_mb, args.recent_hours, cwds_ok)
-        scratch = session_scratch(set(live) | {self_id}, cwds, keep["paths"], cwds_ok=cwds_ok)
+        scratch = session_scratch(set(live) | {self_id}, cwds, keep["paths"], cwds_ok=cwds_ok, self_id=self_id)
         units = transcript_units(args.days, set(live) | {self_id})
         store = storage(sum(w.get("size_mb") or 0 for w in wts) * 1048576 if args.sizes else None)
         if args.apply and args.transcripts:
@@ -1112,7 +1156,7 @@ def main():
             print(f"  {gb(size):>9}  {name}")
         if archived:
             print("Transcript action:", json.dumps(archived))
-    print(f"Keep declarations ({KEEP_DIR}): {len(keep['paths'])} paths, ports {keep['ports'] or '-'}, pids {keep['pids'] or '-'}"
+    print(f"Keep declarations ({KEEP_DIR}): {len(keep['paths'])} paths, {sum(k == 'nomove' for k, _, _ in keep['entries'])} never move, ports {keep['ports'] or '-'}, pids {keep['pids'] or '-'}"
           f"; {len(stale)} no longer resolve (owner reviews; sweep never edits keep files)")
     for s in stale:
         print(f"  stale keep: {s['kind']} {s['value']} ({s['why']}) in {s['file']}")
