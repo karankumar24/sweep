@@ -51,11 +51,20 @@ def run(*args, env=None, timeout=60):
     return r.stdout, r.returncode == 0
 
 
+# Takes no optional locks, so it never gets in the way of a session committing in the same repo, and runs no hook or file watcher.
+GIT = ("git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+
+
 def git(repo, *args, env=None):
-    """git that takes no optional locks, so it never gets in the way of a session committing in the same repo, and that runs no
-    program a repo's own config asks for."""
-    out, ok = run("git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", repo, *args, env=env)
+    """(output, ok). Check runs_filters before asking for "status": that is the one thing here that would run a repo's own programs."""
+    out, ok = run(*GIT, "-C", repo, *args, env=env)
     return out.strip("\n"), ok
+
+
+def runs_filters(repo):
+    """Whether the repo's own config names a program git runs on file contents. The owner's own git config is trusted."""
+    out, _ = git(repo, "config", "--show-scope", "--get-regexp", r"^filter\..*\.(clean|process)$")
+    return any(line.startswith(("local", "worktree")) for line in out.splitlines())
 
 
 def inside(path, folder):
@@ -159,11 +168,11 @@ class Guard:
         self.self_id = self_id if self_id is not None else os.environ.get("CLAUDE_CODE_SESSION_ID", "")
         self.now = time.time()
         self.unchecked = []  # what could not be looked at, in words, for the report
+        self.mine, self._index, self._sessions = {os.getpid()}, None, None
         self.cwds, self.opened, self.cwds_ok = self._open()
         if not self.cwds_ok:
             self.unchecked.append("which folders and files running programs are using (lsof failed)")
         self.live, self.unrecorded, self.commands = self._live()
-        self._index = None
         self.keeps, self.keeps_ok = self._keeps()
 
     # What is running
@@ -195,7 +204,7 @@ class Guard:
 
     def _live(self):
         """Live sessions as {session id: folder}, folders of running Claudes that left no session record, and [(pid, command)] of
-        every program except this one and what started it."""
+        every program except this one and what started it (those pids are kept in self.mine)."""
         out, ok = run("ps", "-axwwo", "pid=,ppid=,etime=,command=")
         claudes, started, parents, commands = set(), {}, {}, {}
         for line in out.splitlines():
@@ -225,6 +234,7 @@ class Guard:
         while pid > 1 and pid not in mine:
             mine.add(pid)
             pid = parents.get(pid, 1)
+        self.mine = mine
         return live, [self.cwds.get(p, "") for p in claudes if p not in recorded], [(p, c) for p, c in commands.items() if p not in mine]
 
     # What is off limits
@@ -270,32 +280,44 @@ class Guard:
             why.append("marked with .sweep-keep")
         return why
 
-    def in_use(self, path):
-        """Hard reasons from what is running: a program works in it, has a file in it open, or was started with its path."""
+    def programs(self, path, skip=()):
+        """Hard reasons from programs: one works in path, has a file in it open, or was started with its path. skip: pids to ignore."""
         if not self.cwds_ok:
             return ["could not check whether a program is using it"]
         if self._index is None:
             self._index = sorted([(same_name(os.path.realpath(c)), p) for p, c in self.cwds.items()] + [(same_name(f), p) for p, f in self.opened])
         real = os.path.realpath(path)
-        spellings, low = {str(path), real, real.replace("/private/tmp/", "/tmp/", 1)}, same_name(real)
-        pid = None
+        low = same_name(real)
         for prefix in (low, low.rstrip(os.sep) + os.sep):
-            at = bisect.bisect_left(self._index, (prefix,))
-            if at < len(self._index) and inside_text(self._index[at][0], low):
-                pid = pid or self._index[at][1]
-        pid = pid or next((p for p, c in self.commands if any(x in c for x in spellings)), None)
-        why = [f"a running program (pid {pid}) is using it"] if pid else []
-        if any(c and inside(c, real) for c in (*self.live.values(), *self.unrecorded)):
+            for name, pid in self._index[bisect.bisect_left(self._index, (prefix,)):]:
+                if not (name == prefix or (prefix.endswith(os.sep) and name.startswith(prefix))):
+                    break
+                if pid not in skip:
+                    return [f"a running program (pid {pid}) is using it"]
+        # The path must end there: ".../s/101" does not hold ".../s/10".
+        ends = r"(?![\w.-])"
+        spellings = {str(path), real, real.replace("/private/tmp/", "/tmp/", 1)}
+        pid = next((p for p, c in self.commands if p not in skip and any(x in c and re.search(re.escape(x) + ends, c) for x in spellings)), None)
+        return [f"a running program (pid {pid}) is using it"] if pid else []
+
+    def in_use(self, path):
+        """Hard reasons from what is running: programs, and sessions that work in it."""
+        why = self.programs(path)
+        if self._sessions is None:
+            self._sessions = [same_name(os.path.realpath(c)) for c in (*self.live.values(), *self.unrecorded) if c]
+        low = same_name(os.path.realpath(path))
+        if self.cwds_ok and any(c == low or c.startswith(low.rstrip(os.sep) + os.sep) for c in self._sessions):
             why.append("a running session is working in it")
         return why
 
     def holds(self, path):
         """Every hard reason to leave path alone."""
-        why, real = [*self.off_limits(path), *self.in_use(path)], os.path.realpath(path)
+        real = os.path.realpath(path)
+        if inside(home(), real) or inside(os.getcwd(), real) or real == os.sep:
+            return ["holds your home folder or this session's folder"]  # before the checks below walk the whole disk
+        why = [*self.off_limits(path), *self.in_use(path)]
         if any(inside(k, path) for k in self.kept("nomove")):
             why.append("a project folder that must stay where it is")
-        if inside(home(), real) or inside(os.getcwd(), real) or real == os.sep:
-            why.append("holds your home folder or this session's folder")
         return why
 
     # What sessions talk about
@@ -314,29 +336,34 @@ class Guard:
                 except OSError:
                     continue
 
-    def named_in_chats(self, needles, days=3):
-        """{key: (named in a live session, named in a recent one)} for needles {key: text}."""
+    def named_in_chats(self, needles, days=3, calls=None):
+        """{key: (named in a live session, named in a recent one)} for needles {key: text}. calls {key: text} are looked for only in
+        what a session ran, because another session's scan prints those spellings in its output."""
         found = {k: [False, False] for k in needles}
         coded = {k: v.encode() for k, v in needles.items()}
+        ran = {k: v.encode() for k, v in (calls or {}).items()}
         for _, live, f in self.chats(days) if needles else ():
             try:
                 data = f.read_bytes()
             except OSError:
                 data = None  # unreadable proves nothing, so it counts as naming everything
             for k, v in coded.items():
-                if data is None or v in data:
+                if data is None or v in data or (k in ran and ran[k] in data and in_a_call(data.splitlines(), ran[k])):
                     found[k][0 if live else 1] = True
         return found
 
     def used_here(self, text):
-        """Whether this session itself ran something that names text. Only its calls count: its results include the scan's output."""
-        for f in (claude_dir() / "projects").glob(f"*/{self.self_id}.jsonl") if self.self_id else ():
-            try:
-                with open(f, "rb") as lines:
-                    if any(b'"tool_use"' in line and text.encode() in line for line in lines):
-                        return True
-            except OSError:
-                return True
+        """Whether this session or one of its subagents ran something that names text. Only calls count: results include the
+        scan's output."""
+        root = claude_dir() / "projects"
+        for pattern in (f"*/{self.self_id}.jsonl", f"*/{self.self_id}/subagents/**/*.jsonl") if self.self_id else ():
+            for f in root.glob(pattern):
+                try:
+                    with open(f, "rb") as lines:
+                        if in_a_call(lines, text.encode()):
+                            return True
+                except OSError:
+                    return True
         return False
 
     def named_in_memory(self, text):
@@ -350,12 +377,20 @@ class Guard:
         return None
 
 
+def in_a_call(lines, text):
+    """Whether a tool call in these chat lines holds text."""
+    return any(text in line and b'"tool_use"' in line for line in lines)
+
+
+def marked_above(path):
+    """A .sweep-keep file in path or in a folder above it."""
+    p = Path(os.path.realpath(path))
+    return any((q / ".sweep-keep").exists() for q in (p, *p.parents))
+
+
 def marked(path):
     """A .sweep-keep file in path, in anything under it, or in a folder above it."""
-    p = Path(os.path.realpath(path))
-    if any((q / ".sweep-keep").exists() for q in (p, *p.parents)):
-        return True
-    return p.is_dir() and bool(find(p, {".sweep-keep"}))
+    return marked_above(path) or (os.path.isdir(path) and bool(find(os.path.realpath(path), {".sweep-keep"})))
 
 
 def trash_tool():

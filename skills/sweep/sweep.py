@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # python3 -I leaves the script's own folder out
@@ -42,16 +43,24 @@ BIG_CACHE = 1e9       # bytes; smaller caches are not worth a line
 GROUPS = dict(processes="Running", worktrees="Worktrees", scratch="Session scratch", chats="Old chats")
 
 # Matched on the program or the script it runs, never on later arguments: "train.py --model sdxl-turbo" is not turbo.
-TOOLS = r"vite|next|astro|nuxt|vitest|turbo|esbuild|playwright|webpack|parcel|storybook|http-server|live-server|serve|nodemon"
+ALONE = (r"vite|next|astro|nuxt|vitest|turbo|esbuild|playwright|webpack|parcel|storybook|http-server|live-server|nodemon"
+         r"|@playwright/mcp|playwright-mcp|mcp-server-playwright")
+TOOLS = ALONE + "|serve"  # "serve" alone could be anything, so it counts only from node_modules or a package runner
+# A folder path as ps prints it, unquoted. A space belongs to it ("Application Support") unless a script ended or a new argument begins.
+FOLDER = r"/(?:[^ ]|(?<!\.js)(?<!\.ts)(?<!\.py)(?<!\.sh)(?<!\.mjs)(?<!\.cjs) (?![-/~.]))*?"
+NODE = (r"(?:\S*/)?(?:node|bun|deno)(?:\s+(?:(?:-r|-C|--require|--import|--loader|--experimental-loader|--conditions|--env-file|--title)\s+\S+"
+        r"|-\S+))*\s+")
 DEV = re.compile(
-    r"^(?:\S*/)?(?:npm|pnpm|yarn|bun|bunx|npx)(?:\s+(?:exec|run|x|dlx|-\S+))*\s+(?:dev|start|preview|" + TOOLS + r")(?=[\s:@]|$)"
-    r"|^(?:\S*/)?(?:node|bun|deno)(?:\s+-\S+)*\s+\S*node_modules/(?:\.bin/|@[\w.-]+/)?@?(?:" + TOOLS + r")(?=[\s/.]|$)"
-    r"|^(?:\S*/)?(?:" + TOOLS + r"|next-server)(?=\s|$)|^(?:\S*/)?(?:node\s+\S*/)?tsc\s(?:.*\s)?(?:--watch|-w)(?=\s|$)"
-    r"|^/?(?:[^ ]| (?!-))*?python[\d.]*\s+(?:-[^m\s]\S*\s+)*-m\s+http\.server(?=\s|$)"
-    r"|^/(?:[^ ]| (?!-))*?/ms-playwright/|^(?:\S*/)?chrome-headless-shell(?=\s|$)|^/(?:[^ ]| (?!-))*?/Google Chrome for Testing(?=\s|$)", re.I)
+    r"^(?:" + NODE + r")?(?:" + FOLDER + r"/|\S*/)?(?:npm|pnpm|yarn|bun|bunx|npx)(?:(?:-cli)?\.[cm]?js)?"
+    r"(?:\s+(?:(?:--prefix|--filter|--dir|--cwd|--workspace|workspace|-F|-C|-w)\s+\S+|exec|run|x|dlx|-\S+))*"
+    r"\s+(?:dev|start|preview|" + TOOLS + r")(?=[\s:@]|$)"
+    r"|^(?:" + NODE + r")?(?:" + FOLDER + r"/|\S*/)?node_modules/(?:\.bin/|@[\w.-]+/)?@?(?:" + TOOLS + r")(?=[\s/.]|$)"
+    r"|^(?:\S*/)?(?:" + ALONE + r"|next-server)(?=\s|$)|^(?:\S*/)?(?:node\s+\S*/)?tsc(?:\.js)?\s(?:.*\s)?(?:--watch|-w)(?=\s|$)"
+    r"|^(?:" + FOLDER + r"/|\S*/)?python[\d.]*\s+(?:-[^m\s]\S*\s+)*-m\s+http\.server(?=\s|$)"
+    r"|^" + FOLDER + r"/ms-playwright/|^(?:\S*/)?chrome-headless-shell(?=\s|$)|^" + FOLDER + r"/Google Chrome for Testing(?=\s|$)", re.I)
 CODEX = re.compile(r"^(?:\S*/)?(?:node\s+)?\S*(?:app-server-broker\.mjs\s+serve|codex-companion\.mjs\s+task-worker)\b|^(?:node\s+)?(?:\S*/)?codex\s+app-server\b"
                    r"|^(?:\S*/)?codex-code-mode-host\b")
-BLENDER = re.compile(r"^(?:/(?:[^ ]| (?!-))*?/)?blender(?:\.app/Contents/MacOS/blender)?\s(?:.*\s)?(?:-b|--background)(?:\s|$)", re.I)  # not the open app
+BLENDER = re.compile(r"^(?:" + FOLDER + r"/)?blender(?:\.app/Contents/MacOS/blender)?\s(?:.*\s)?(?:-b|--background)(?:\s|$)", re.I)  # not the open app
 AWAKE = re.compile(r"^(?:/usr/bin/)?caffeinate\b")
 SYSTEM = ("/System/", "/usr/libexec/", "/usr/sbin/", "/Applications/", "/Library/")
 SHELL_CALL = "/shell-snapshots/"  # the shell that wraps one Bash call of a Claude session
@@ -206,7 +215,7 @@ def process_item(g, table, root, members, kind, orphan, open_ports, starter, sta
     kept = next((k for k in g.kept("path") for c in folders if inside(c, k)), None)
     if kept:
         hard.append(f"works in {short(kept)}, which is on the keep list")
-    elif any((Path(c) / ".sweep-keep").exists() for c in folders):
+    elif any(guard.marked_above(c) for c in folders):
         hard.append("works in a folder marked with .sweep-keep")
     if any(is_claude(table[m]["command"]) for m in members):
         hard.append("a Claude is running inside it")
@@ -319,7 +328,7 @@ def find_worktrees(g, found=None):
         base = base if has_base and base != "origin/HEAD" else ""
         blocks = [dict(line.partition(" ")[::2] for line in b.splitlines()) for b in listing.split("\n\n")[1:]]  # the first is the main checkout
         trees = {f["worktree"]: f for f in blocks if f.get("worktree") and "bare" not in f and "prunable" not in f}
-        named = g.named_in_chats({p: p for p in trees})
+        named = g.named_in_chats({p: p for p in trees}, calls={p: short(p) for p in trees})
         out += [worktree_item(g, repo, path, fields, base, named[path]) for path, fields in trees.items()]
     return out
 
@@ -329,7 +338,7 @@ REBUILT = {"node_modules", ".next", ".turbo", ".vite", "__pycache__", ".DS_Store
 
 
 def worktree_item(g, repo, path, fields, base, named=(False, False)):
-    hard, soft = g.holds(path), []
+    hard, soft, status = g.holds(path), [], ""
     if named[0]:
         hard.append("a running session talks about it")
     elif named[1]:
@@ -339,9 +348,14 @@ def worktree_item(g, repo, path, fields, base, named=(False, False)):
         hard.append("a rebase, merge or bisect is paused in it")
     if "locked" in fields:
         hard.append("locked in git" + (f": {fields['locked']}" if fields["locked"] else ""))
-    status, ok = git(path, "status", "--porcelain", "--untracked-files=all", "--ignored")
-    if not ok:
-        hard.append("git could not read its state")
+    if os.path.isdir(os.path.join(gitdir, "modules")):
+        hard.append("it has git submodules, which sweep cannot check")
+    if guard.runs_filters(path):
+        hard.append("its git settings run a program on every file, so it was not checked")
+    else:
+        status, ok = git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=all")
+        if not ok:
+            hard.append("git could not read its state")
     lines = status.splitlines()
     changed = [x for x in lines if not x.startswith("!! ")]
     if changed:
@@ -353,8 +367,10 @@ def worktree_item(g, repo, path, fields, base, named=(False, False)):
     if private:
         soft.append(f"git ignores {len(private)} of its files or folders, and they would be deleted for good, not moved to the Trash: "
                     + ", ".join(private[:8]) + (" …" if len(private) > 8 else ""))
-    flags, _ = git(path, "ls-files", "-v")
-    if any(x[:1].islower() or (x[:1] == "S" and os.path.lexists(os.path.join(path, x[2:]))) for x in flags.splitlines()):
+    flags, ok = git(path, "ls-files", "-v", "-z")
+    if not ok:
+        hard.append("git could not list its files")
+    if any(x[:1].islower() or (x[:1] == "S" and os.path.lexists(os.path.join(path, x[2:]))) for x in flags.split("\0")):
         hard.append("holds files git was told not to watch, so changes in them do not show")
     total, newest, blocked = tree(path)
     if blocked:
@@ -373,7 +389,7 @@ def worktree_item(g, repo, path, fields, base, named=(False, False)):
 
 def remove_worktree(it):
     """git refuses by itself when files are changed or untracked. The branch stays."""
-    r = subprocess.run(("git", "-C", it["repo"], "worktree", "remove", it["path"]), capture_output=True, text=True, errors="replace")
+    r = subprocess.run((*guard.GIT, "-C", it["repo"], "worktree", "remove", it["path"]), capture_output=True, text=True, errors="replace")
     if r.returncode == 0 and not os.path.lexists(it["path"]):
         return "removed" + ("" if it["title"].endswith("[no branch]") else ", its branch stays")
     return f"git stopped: {(r.stderr.strip().splitlines() or ['no reason given'])[-1][:200]}"
@@ -414,7 +430,8 @@ def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False):
     if not total and not blocked:
         return None  # empty folders cost nothing
     own = bool(mine) and inside(mine, d)
-    hard, soft = g.off_limits(d) if own else g.holds(d), []
+    # Only what is in the scratchpad can go, so a command of this session that logs next to it is no reason to keep it.
+    hard, soft = [*g.off_limits(d), *g.programs(d / "scratchpad", g.mine)] if own else g.holds(d), []
     if not own and (live or sid in g.live):
         hard.append("a running session uses it")
     elif not own and newborn:
@@ -423,13 +440,18 @@ def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False):
         hard.append("a Claude is running that left no record of which folder is its own")
     if blocked:
         hard.append("parts of it cannot be read")
-    if any(os.path.isdir(os.path.join(os.path.dirname(x), "objects")) and not x.endswith("/.git/HEAD") for x in guard.find(d, {"HEAD"})):
+    stores = [os.path.dirname(x) for x in guard.find(d, {"HEAD"}) if os.path.isdir(os.path.join(os.path.dirname(x), "objects"))]
+    if any("/.git/" not in x + "/" for x in stores):
         (soft if own else hard).append("a bare git repo is inside")
-    for repo in (os.path.dirname(x) for x in guard.find(d, {".git"})):
+    # A submodule's commits live in the .git folder of the repo around it, also when the submodule itself is gone.
+    for repo in (*(os.path.dirname(x) for x in guard.find(d, {".git"})), *(x for x in stores if "/.git/modules/" in x)):
         remotes, _ = git(repo, "config", "--get-regexp", r"^remote\..*\.url$")
         if any(inside(u, d) for line in remotes.splitlines() if os.path.exists(u := line.split(" ", 1)[-1])):
             (soft if own else hard).append(f"a git repo inside is only pushed to another folder in here: {os.path.relpath(repo, d)}")
-        changed, ok = git(repo, "status", "--porcelain", "--untracked-files=all")
+        if guard.runs_filters(repo):
+            (soft if own else hard).append(f"a git repo inside runs a program on every file, so it was not checked: {os.path.relpath(repo, d)}")
+            continue
+        changed, ok = ("", True) if "/.git/modules/" in repo else git(repo, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all")
         unpushed, counted = git(repo, "rev-list", "--count", "--all", "--not", "--remotes")
         if not ok or changed or not counted or unpushed != "0":
             (soft if own else hard).append(f"a git repo inside has work that is nowhere else: {os.path.relpath(repo, d)}")
@@ -446,9 +468,9 @@ def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False):
         soft.append(f"Claude's memory names it ({note.name})")
     verdict, why = judge(hard, soft, [f"its session has ended and nothing changed for {ago(g.now - last)}"])
     try:
-        parts = [e.path for e in os.scandir(d / "scratchpad")]
+        parts = {e.path: fingerprint([e.path]) if own else "" for e in os.scandir(d / "scratchpad")}
     except OSError:
-        parts = []
+        parts = {}
     biggest = sorted(((tree(x)[0], os.path.basename(x)) for x in parts), reverse=True)[:3]
     where = "this session" if own else d.parent.name.replace("-", "/")[-40:] if sid else "desktop app session"
     return item("scratch", os.path.realpath(d), verdict, f"{where}: {d.name[:12]}", why, path=str(d), bytes=total, own=own, parts=parts, mark="" if own else fingerprint([d]),
@@ -456,10 +478,17 @@ def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False):
 
 
 def clear_scratch(it):
-    """A finished session's folder goes whole. This session keeps its folder and loses only what the owner was shown: it may have
-    written more since."""
-    left = trash([x for x in it["parts"] if os.path.lexists(x)] if it["own"] else [it["path"]])
-    return "in the Trash" if not left else f"{len(left)} parts could not be moved"
+    """A finished session's folder goes whole. This session keeps its folder and loses only what the owner was shown, as it was
+    then: it may have written more since."""
+    if not it["own"]:
+        return "could not be moved" if trash([it["path"]]) else "in the Trash"
+    there = [x for x in it["parts"] if os.path.lexists(x)]
+    same_as_shown = [x for x in there if fingerprint([x]) == it["parts"][x]]
+    left = trash(same_as_shown)
+    if left or (there and not same_as_shown):
+        return f"{len(left)} parts could not be moved" if left else "left alone, all of it changed since the scan"
+    changed = [os.path.basename(x) for x in there if x not in same_as_shown]
+    return "in the Trash" + (f", except what changed since the scan: {', '.join(changed[:5])}" if changed else "")
 
 
 # ---------------------------------------------------------------- old chats
@@ -550,7 +579,8 @@ def stamp(path):
 
 
 def pack(items):
-    """Put the chats in one archive and compare every file in it with its original. Returns (archive, {changed file}) or raises."""
+    """Put the chats in one archive and compare every file in it with its original. Returns (archive, {changed file}) or raises, and
+    then leaves nothing behind: a cut-off archive looks like a whole one."""
     folder = archive_dir()
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     names = [os.path.relpath(f, home()) for it in items for f in files_under(it["paths"])]
@@ -564,6 +594,17 @@ def pack(items):
     while any(Path(f"{base}{f'-{n}' if n else ''}{ext}").exists() for ext in (".tgz", ".index.txt")):
         n += 1
     target = Path(f"{base}{f'-{n}' if n else ''}.tgz")
+    index = target.with_name(target.name.replace(".tgz", ".index.txt"))
+    try:
+        return target, fill(target, index, items, names, before)
+    except BaseException:
+        target.unlink(missing_ok=True)  # our own unfinished archive; the originals are untouched
+        index.unlink(missing_ok=True)
+        raise
+
+
+def fill(target, index, items, names, before):
+    """Write and check the archive, then its index. Returns the files that changed meanwhile."""
     with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
         for name in names:
             try:
@@ -583,12 +624,11 @@ def pack(items):
     moved = {n for n in names if stamp(home() / n) != before[n]}
     bad = [n for n in names if n not in good and n not in moved and not os.path.islink(home() / n)]
     if bad:
-        target.unlink()  # our own unfinished archive; the originals are untouched
         raise RuntimeError(f"{len(bad)} files did not match their originals in the archive, so nothing was removed")
-    write_private(target.with_name(target.name.replace(".tgz", ".index.txt")), "session\tproject\tlast used\tsize\ttitle\n" + "".join(
+    write_private(index, "session\tproject\tlast used\tsize\ttitle\n" + "".join(
         f"{it['sid']}\t{it['project']}\t{time.strftime('%Y-%m-%d', time.localtime(it['newest']))}\t{size(it['bytes'])}\t{it['title']}\n"
         for it in items))
-    return target, moved
+    return moved
 
 
 def retire_chats(items, archive):
@@ -616,34 +656,41 @@ def chat_folders():
 def restore(words):
     """Put archived chats back where they were. Files that exist are never overwritten. They count as used today, or Claude
     Code's own 30-day cleanup would delete them again."""
-    wanted, done, rows = words.lower().split(), [], {}
+    wanted, done, rows, where, damaged = words.lower().split(), [], {}, {}, []
+    by_id = all(SESSION_ID.fullmatch(w) for w in wanted)
     for index in sorted(archive_dir().glob("*.index.txt"), reverse=True):
         for row in index.read_text(errors="replace").splitlines()[1:]:
-            if all(w in row.lower() for w in wanted) and (m := SESSION_ID.search(row)):
+            if (any if by_id else all)(w in row.lower() for w in wanted) and (m := SESSION_ID.search(row)):
                 rows.setdefault(m.group(), row)
-    if len(rows) > 3:
+                where.setdefault(index.with_name(index.name.replace(".index.txt", ".tgz")), set()).add(m.group())
+    if len(rows) > 1 and not by_id:
         print(f"{len(rows)} archived chats match. Show the owner these and restore by id:")
         for key, row in rows.items():
             print(f"  {key}  " + "  ".join(x for x in row.split("\t") if key not in x))
         return 1
-    for archive in sorted(archive_dir().glob("*.tgz"), reverse=True):
-        if not rows:
-            break
-        with tarfile.open(archive) as tar:
-            for m in tar:
-                target = home() / m.name
-                ok = (m.isfile() and any(i in m.name for i in rows) and not os.path.lexists(target)
-                      and any(inside(target.parent, folder) for folder in chat_folders()))
-                if ok:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    part = target.with_name(f".{target.name}.part")  # a half-written chat must never look like a whole one
-                    with tar.extractfile(m) as src, open(part, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    os.rename(part, target)
-                    done.append(m.name)
+    for archive, ids in where.items():  # newest first; one that cannot be read must not stop an older one
+        part = None
+        try:
+            with tarfile.open(archive) as tar:
+                for m in tar:
+                    target = home() / m.name
+                    ok = (m.isfile() and any(i in m.name for i in ids) and not os.path.lexists(target)
+                          and any(inside(target.parent, folder) for folder in chat_folders()))
+                    if ok:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        part = target.with_name(f".{target.name}.part")  # a half-written chat must never look like a whole one
+                        with tar.extractfile(m) as src, open(part, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        os.rename(part, target)
+                        done.append(m.name)
+        except (OSError, EOFError, tarfile.TarError, zlib.error) as e:
+            damaged.append(archive)
+            if part:
+                part.unlink(missing_ok=True)
+            print(f"{short(archive)} could not be read to the end ({type(e).__name__}), so something may be missing")
     sessions = sorted({m.group() for n in done if (m := SESSION_ID.search(n))})
     print(f"restored {len(sessions)} chats ({len(done)} files): {', '.join(sessions)}" if done else
-          "nothing restored: no archived chat matches, or it is already back")
+          "nothing restored" if damaged else "nothing restored: no archived chat matches, or it is already back")
     return 0 if done else 1
 
 
@@ -659,7 +706,7 @@ def notes(g, found_repos, table=None):
     for repo in found_repos:
         if any(c and inside(c, repo) for c in (*g.live.values(), *g.unrecorded)):
             continue  # someone is on it
-        changed, _ = git(repo, "status", "--porcelain")
+        changed = "" if guard.runs_filters(repo) else git(repo, "status", "--porcelain", "--ignore-submodules=all")[0]
         unpushed, _ = git(repo, "rev-list", "--count", "--branches", "--not", "--remotes")
         stashes, _ = git(repo, "stash", "list")
         remote, _ = git(repo, "remote")
@@ -823,9 +870,15 @@ def clean(args):
         guard.record(state("log.jsonl"), dict(when=time.strftime("%Y-%m-%d %H:%M:%S"), what=was["title"], group=was["group"],
                      path=was.get("path") or was.get("paths") or was.get("command"), why=was["why"], outcome=outcome))
 
-    trashable = bool(guard.trash_tool())
+    trashable, at_chats = bool(guard.trash_tool()), None
     for key, was in picked.items():
-        fresh, _, unchecked = look((was["group"],), plan["mine"], plan["days"])  # each one looked at again right before it goes
+        # Each one is looked at again right before it goes. Chats share one look, because they all go together at the end, after
+        # retire_chats has checked them once more.
+        if was["group"] != "chats":
+            fresh, _, unchecked = look((was["group"],), plan["mine"], plan["days"])
+        else:
+            at_chats = at_chats or look(("chats",), plan["mine"], plan["days"])
+            fresh, _, unchecked = at_chats
         now = next((i for i in fresh if i["id"] == key), None)
         stopping = args.do == "stop" and now and now.get("in_use")  # the one thing clean refuses and stop is for
         if args.do == "stop" and was["group"] != "processes":
@@ -854,7 +907,7 @@ def add_keep(kind, value):
         return 2
     if kind != "port":
         value = os.path.realpath(os.path.expanduser(value))
-        if "\n" in value or re.search(r"\s#", value):
+        if "\n" in value or re.search(r"\s#", value) or value != value.strip():
             print(f"{value!r} cannot be written in a keep list. Put an empty .sweep-keep file in the folder instead.", file=sys.stderr)
             return 2
         if not os.path.lexists(value):

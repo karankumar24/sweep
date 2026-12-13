@@ -240,6 +240,25 @@ class Processes(Sandbox):
                    "/usr/libexec/containermanagerd", "uv run blender-mcp", "vim vite.config.js", "node /x/nextcloud.js"):
             self.assertFalse(sweep.known_kind(no), no)
 
+    def test_every_way_a_dev_server_is_started(self):
+        app = "/Users/me/Library/Application Support/Claude/scratch-workspaces/a/app"
+        for yes in (f"node {app}/node_modules/.bin/vite", f"{app}/node_modules/@esbuild/darwin-arm64/bin/esbuild --service=0.25 --ping",
+                    "node /opt/homebrew/bin/pnpm dev", "node /opt/homebrew/bin/yarn run dev", "node /usr/local/lib/node_modules/npm/bin/npm-cli.js run dev",
+                    "npm --prefix web run dev", "pnpm --filter web dev", "yarn workspace web dev", "npm exec @playwright/mcp@latest",
+                    "node /x/node_modules/.bin/playwright-mcp", "node /x/node_modules/.bin/mcp-server-playwright", "node /x/node_modules/@playwright/mcp/cli.js",
+                    "node --require /x/hook.js /x/node_modules/.bin/vite", "node /x/node_modules/serve/build/main.js", "npx serve dist",
+                    "node /x/node_modules/typescript/lib/tsc.js --watch"):
+            self.assertTrue(sweep.known_kind(yes), yes)
+        for no in ("/Users/me/llm/serve --model x", "/usr/bin/python3 /x/job.py /Users/me/ms-playwright/data", "/usr/bin/python3 /Users/me/blender -b",
+                   "node /x/job.js /y/node_modules/.bin/vite", "node /x/job.js y/node_modules/.bin/vite", "/bin/bash /x/run.sh y/node_modules/.bin/vite"):
+            self.assertFalse(sweep.known_kind(no), no)
+
+    def test_a_marker_in_a_folder_above_protects_a_server(self):
+        (self.tmp / "app/web").mkdir(parents=True)
+        touch(self.tmp / "app/.sweep-keep")
+        got = self.verdict(ps((900, 1, 72, VITE)), {900: (555, "")}, g=self.guard(cwds={900: str(self.tmp / "app/web")}))
+        self.assertEqual(got, ("keep", "works in a folder marked with .sweep-keep"))
+
     def test_etime(self):
         self.assertEqual([sweep.seconds(x) for x in ("02:03", "01:02:03", "2-03:04:05")], [123, 3723, 183845])
 
@@ -403,6 +422,35 @@ class Worktrees(Sandbox):
         self.assertEqual(self.one()["verdict"], "keep")
         self.assertIn("told not to watch", self.one()["why"][0])
 
+    def test_the_same_for_a_name_git_would_quote(self):
+        touch(self.origin / "caf\u00e9.txt", data=b"a")
+        sh("git", "add", ".", cwd=self.origin)
+        sh("git", "commit", "-qm", "two", cwd=self.origin)
+        sh("git", "pull", "-q", cwd=self.repo)
+        path = self.tree()
+        sh("git", "update-index", "--skip-worktree", "caf\u00e9.txt", cwd=path)
+        touch(path / "caf\u00e9.txt", data=b"my only copy")
+        age(path, 9)
+        self.assertIn("told not to watch", "; ".join(self.one()["why"]))
+        self.assertEqual(self.one()["verdict"], "keep")
+
+    def test_a_worktree_with_submodules_is_kept(self):
+        sub = self.tmp / "sub"
+        sh("git", "init", "-q", sub)
+        touch(sub / "s")
+        sh("git", "add", ".", cwd=sub)
+        sh("git", "commit", "-qm", "s", cwd=sub)
+        local = ("git", "-c", "protocol.file.allow=always", "submodule")
+        sh(*local, "add", "-q", sub, "sub", cwd=self.origin)
+        sh("git", "commit", "-qm", "sub", cwd=self.origin)
+        sh("git", "pull", "-q", cwd=self.repo)
+        path = self.tree()
+        sh(*local, "update", "-q", "--init", cwd=path)
+        sh("git", "commit", "-q", "--allow-empty", "-m", "only here", cwd=path / "sub")
+        sh("git", "config", "submodule.sub.ignore", "all", cwd=self.repo)
+        age(path, 9)
+        self.assertEqual(self.one()["verdict"], "keep")
+
     def test_ignored_renders_and_secrets_in_build_folders_are_shown(self):
         path = self.tree()
         with open(self.repo / ".git/info/exclude", "a") as f:
@@ -433,12 +481,36 @@ class Worktrees(Sandbox):
         touch(self.claude / f"projects/p/{sid(1)}.jsonl", 9 * DAY, f"cd {path}".encode())
         self.assertEqual(self.one(live={sid(1): "/elsewhere"})["verdict"], "keep")
 
+    def test_the_short_spelling_counts_only_in_what_a_session_ran(self):
+        self.tree()
+        chat = self.claude / f"projects/p/{sid(1)}.jsonl"
+        touch(chat, 0, b'{"type":"tool_result","content":"  safe  w1 ~/wt [wt]"}')  # another session's scan printed it
+        self.assertEqual(self.one(live={sid(1): "/elsewhere"})["verdict"], "safe")
+        touch(chat, 0, b'{"type":"tool_use","input":{"command":"git -C ~/wt push"}}')
+        self.assertEqual(self.one(live={sid(1): "/elsewhere"})["verdict"], "keep")
+
     def test_a_repo_cannot_make_the_scan_run_its_programs(self):
         path, trap = self.tree(), self.tmp / "ran"
         sh("git", "config", "core.fsmonitor", f"touch {trap}; false", cwd=self.repo)
         self.one()
         self.assertFalse(trap.exists())
         self.assertTrue(path.exists())
+
+    def test_nor_the_cleaning(self):
+        path, trap = self.tree(), self.tmp / "ran"
+        sh("git", "config", "core.fsmonitor", f"touch {trap}; false", cwd=self.repo)
+        self.call("scan")
+        self.call("clean", "worktrees:safe")
+        self.assertEqual((trap.exists(), path.exists()), (False, False))
+
+    def test_a_file_filter_is_never_run(self):
+        path, trap = self.tree(), self.tmp / "ran"
+        sh("git", "config", "filter.z.clean", f"touch {trap}; cat", cwd=self.repo)
+        (self.repo / ".git/info/attributes").write_text("* filter=z\n")
+        touch(path / "a.txt", 50, b"b\n")
+        self.call("scan")
+        self.assertFalse(trap.exists())
+        self.assertIn("run a program on every file", "; ".join(self.one()["why"]))
 
     def test_soft_reasons(self):
         path = self.tree(days=0)
@@ -523,6 +595,71 @@ class Scratch(Sandbox):
         self.assertIn("in the Trash", out)
         self.assertTrue((d / "scratchpad").is_dir())
         self.assertEqual(os.listdir(d / "scratchpad"), ["written-after-the-yes.txt"])
+
+    def test_what_changed_inside_a_shown_folder_stays(self):
+        d = self.make("101", where="s", days=0)
+        for name in ("out/a.txt", "done/b.txt"):
+            touch(d / "scratchpad" / name)
+        self.call("scan", "--mine", d / "scratchpad")
+        touch(d / "scratchpad/out/late.md")
+        touch(d / "scratchpad/out.png", data=b"rewritten after the yes")
+        out = self.call("clean", next(i for i, x in self.plan().items() if x["group"] == "scratch"))[1]
+        self.assertIn("except what changed since the scan: ", out)
+        self.assertEqual(sorted(os.listdir(d / "scratchpad")), ["out", "out.png"])
+
+    def test_this_sessions_files_stay_while_a_program_uses_them(self):
+        d = self.make("101", where="s", days=0)
+        g = self.guard(cwds={7: str(d / "scratchpad")})
+        self.assertEqual(self.find(g, mine=str(d / "scratchpad"))["101"]["verdict"], "keep")
+        g = self.guard(cwds={7: str(d / "scratchpad")})
+        g.mine = {7}  # the shell this scan itself runs in
+        self.assertEqual(self.find(g, mine=str(d / "scratchpad"))["101"]["verdict"], "ask")
+
+    def test_a_folder_only_a_subagent_used_is_asked_about(self):
+        self.make("101", where="s")
+        touch(self.claude / f"projects/p/{sid(99)}/subagents/agent-a1.jsonl", data=b'{"type":"tool_use","input":"ls /private/tmp/claude-501/s/101/scratchpad"}')
+        self.assertEqual(self.find()["101"]["why"], ["this session used it earlier"])
+
+    def test_a_longer_folder_name_is_another_folder(self):
+        a = self.make("10", where="s")
+        g = self.guard()
+        g.commands = [(7, f"node {a}1/scratchpad/server.js")]
+        self.assertEqual(g.in_use(a), [])
+        for end in ("", "/x.js", '"', " --x"):
+            g.commands = [(7, f'node "{a}{end}')]
+            self.assertTrue(g.in_use(a), end)
+
+    def test_a_session_resumed_halfway_through_keeps_its_folder(self):
+        self.make(sid(1)), self.make(sid(2))
+        self.call("scan")
+        real, look, gone = sweep.trash, guard.Guard._live, []
+
+        def live(g):
+            found, unrecorded, commands = look(g)
+            return {**found, **({sid(2): "/x"} if gone else {})}, unrecorded, commands
+        with mock.patch.object(sweep, "trash", lambda p: gone.append(p) or real(p)), mock.patch.object(guard.Guard, "_live", live):
+            self.call("clean", *sorted(self.plan(), key=lambda k: self.plan()[k]["path"]))
+        self.assertEqual([(self.scratch / "-Users-me-app" / sid(n)).exists() for n in (1, 2)], [False, True])
+
+    def test_a_pushed_clone_with_a_submodule_is_not_a_bare_repo(self):
+        up, sub = self.tmp / "up", self.tmp / "sub"
+        local = ("git", "-c", "protocol.file.allow=always")
+        for r in (up, sub):
+            sh("git", "init", "-q", "-b", "main", r)
+            touch(r / "a")
+            sh("git", "add", ".", cwd=r)
+            sh("git", "commit", "-qm", "x", cwd=r)
+        sh(*local, "submodule", "add", "-q", sub, "sub", cwd=up)
+        sh("git", "commit", "-qm", "s", cwd=up)
+        d = self.make(sid(1))
+        clone = d / "scratchpad/c"
+        sh(*local, "clone", "-q", "--recurse-submodules", up, clone)
+        age(d, 9)
+        self.assertEqual(self.find()[sid(1)]["verdict"], "safe")
+        sh("git", "commit", "-q", "--allow-empty", "-m", "only here", cwd=clone / "sub")
+        sh("git", "submodule", "deinit", "-q", "-f", "sub", cwd=clone)  # its commits now live only in .git/modules
+        age(d, 9)
+        self.assertIn("work that is nowhere else", "; ".join(self.find()[sid(1)]["why"]))
 
     def test_a_folder_a_running_session_names_is_kept(self):
         self.make(sid(1))
@@ -715,6 +852,65 @@ class Chats(Sandbox):
         self.call("clean", "chats:safe")
         self.call("restore", sid(1))
         self.assertLess(time.time() - f.stat().st_mtime, DAY)
+
+    def test_a_damaged_archive_does_not_stop_an_older_one(self):
+        f = self.chat(1, data=os.urandom(9000))
+        self.call("scan")
+        self.call("clean", "chats:safe")
+        folder = self.home / "Archives/claude-chats"
+        good = next(folder.glob("*.tgz")).read_bytes()
+        index = next(folder.glob("*.index.txt")).read_bytes()
+        for n, broken in enumerate((good[:200], good[:-4000], b"", b"not an archive")):
+            touch(folder / f"chats-2099-01-0{n + 1}.tgz", data=broken)
+            touch(folder / f"chats-2099-01-0{n + 1}.index.txt", data=index)
+        touch(folder / "chats-2100-01-01.tgz", data=good[:200])  # and one without an index
+        code, out = self.call("restore", sid(1))
+        self.assertEqual((code, f.stat().st_size), (0, 9000), out)
+        self.assertIn("could not be read to the end", out)
+        self.assertEqual([x.name for x in f.parent.glob(".*.part")], [])
+
+    def test_a_full_disk_leaves_no_half_archive(self):
+        f = self.chat(1)
+        self.call("scan")
+        add, calls = tarfile.TarFile.add, []
+
+        def full(tar, *a, **kw):
+            calls.append(a)
+            if len(calls) == 2:
+                raise OSError(28, "No space left on device")
+            return add(tar, *a, **kw)
+        with mock.patch.object(tarfile.TarFile, "add", full):
+            self.assertIn("No space left", self.call("clean", "chats:safe")[1])
+        self.assertEqual((f.exists(), os.listdir(self.home / "Archives/claude-chats")), (True, []))
+
+    def test_many_chats_are_looked_at_once(self):
+        for n in range(1, 9):
+            self.chat(n, extra=False)
+        self.call("scan")
+        with mock.patch.object(sweep, "find_chats", side_effect=sweep.find_chats) as looked:
+            self.assertIn("8 of 8 done", self.call("clean", "chats:safe")[1])
+        self.assertEqual(looked.call_count, 1)
+
+    def test_two_matches_are_listed_and_two_ids_are_restored(self):
+        files = [self.chat(n) for n in (1, 2)]
+        self.call("scan")
+        self.call("clean", "chats:safe")
+        self.assertIn("2 archived chats match", self.call("restore", "app")[1])
+        self.assertFalse(any(f.exists() for f in files))
+        self.call("restore", sid(1), sid(2))
+        self.assertTrue(all(f.exists() for f in files))
+
+    def test_chats_archived_by_the_first_sweep_come_back(self):
+        """Its index has other columns, and its files another name."""
+        f = self.chat(1, data=b"hello")
+        folder = self.home / "Archives/claude-chats"
+        folder.mkdir(parents=True)
+        with tarfile.open(folder / "claude-codex-chats-2026-12-09-014356.tgz", "w:gz") as tar:
+            tar.add(f, arcname=os.path.relpath(f, self.home))
+        touch(folder / "claude-codex-chats-2026-12-09-014356.index.txt", data=f"kind\tproject\tsession\nclaude\t-Users-me-app\t{sid(1)}\n".encode())
+        f.unlink()
+        self.call("restore", sid(1))
+        self.assertEqual(f.read_bytes(), b"hello")
 
     def test_a_vague_restore_lists_instead_of_restoring(self):
         files = [self.chat(n) for n in range(1, 6)]
@@ -923,6 +1119,13 @@ class Contract(Sandbox):
         self.assertTrue(g.holds(self.home / "app"))
         self.assertEqual(g.holds(self.home / "app/shots"), [])
         self.assertEqual([v for _, v, _ in g.stale_keeps()], [f"{self.home}/gone"])
+
+    def test_a_folder_name_the_keep_list_cannot_hold_is_refused(self):
+        for name in ("foo ", "a #b"):
+            (self.home / name).mkdir()
+            code, out = self.call("keep", "path", self.home / name)
+            self.assertEqual(code, 2, out)
+            self.assertIn(".sweep-keep", out)
 
     def test_keep_command(self):
         (self.home / "x").mkdir()
