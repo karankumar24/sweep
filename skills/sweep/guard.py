@@ -7,6 +7,7 @@ Two kinds of reason:
   soft  nothing proves it is needed, but proof that it is not is incomplete. The owner decides.
 A check that could not run is a hard reason: an unmeasured thing is not a free thing.
 """
+import bisect
 import hashlib
 import json
 import os
@@ -162,6 +163,7 @@ class Guard:
         if not self.cwds_ok:
             self.unchecked.append("which folders and files running programs are using (lsof failed)")
         self.live, self.unrecorded, self.commands = self._live()
+        self._index = None
         self.keeps, self.keeps_ok = self._keeps()
 
     # What is running
@@ -272,11 +274,16 @@ class Guard:
         """Hard reasons from what is running: a program works in it, has a file in it open, or was started with its path."""
         if not self.cwds_ok:
             return ["could not check whether a program is using it"]
+        if self._index is None:
+            self._index = sorted([(same_name(os.path.realpath(c)), p) for p, c in self.cwds.items()] + [(same_name(f), p) for p, f in self.opened])
         real = os.path.realpath(path)
-        spellings = {str(path), real, real.replace("/private/tmp/", "/tmp/", 1)}
-        pid = (next((p for p, c in self.cwds.items() if inside(c, real)), None)
-               or next((p for p, f in self.opened if inside_text(same_name(f), same_name(real))), None)
-               or next((p for p, c in self.commands if any(x in c for x in spellings)), None))
+        spellings, low = {str(path), real, real.replace("/private/tmp/", "/tmp/", 1)}, same_name(real)
+        pid = None
+        for prefix in (low, low.rstrip(os.sep) + os.sep):
+            at = bisect.bisect_left(self._index, (prefix,))
+            if at < len(self._index) and inside_text(self._index[at][0], low):
+                pid = pid or self._index[at][1]
+        pid = pid or next((p for p, c in self.commands if any(x in c for x in spellings)), None)
         why = [f"a running program (pid {pid}) is using it"] if pid else []
         if any(c and inside(c, real) for c in (*self.live.values(), *self.unrecorded)):
             why.append("a running session is working in it")
