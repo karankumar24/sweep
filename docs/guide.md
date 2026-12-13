@@ -56,7 +56,7 @@ python3 -I ~/.claude/skills/sweep/sweep.py scan
 | `scan` | looks, changes nothing, gives every item an id. `--all` also shows what was kept and why, `--days 30` offers only chats older than that |
 | `clean ID ...` | checks those items again and cleans them. `scratch:safe` means every safe one the last scan showed in that group. Works for 2 hours after a scan |
 | `stop ID` | stops a program a running session started, which `clean` refuses to do |
-| `restore WORDS` | puts archived chats back, by title, project or id. Never overwrites |
+| `restore WORDS` | puts an archived chat back, by title, project or id. If several match it lists them, and you pass the ids you want. Never overwrites |
 | `hide ID` | stops showing a "worth knowing" line |
 
 `~/.claude/sweep/log.jsonl` keeps the last 500 things it cleaned, with the reason.

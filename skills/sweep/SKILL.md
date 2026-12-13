@@ -45,5 +45,5 @@ In the Claude desktop app (tools named `mcp__ccd_*`), read [references/desktop-a
 ## Afterwards
 
 - "Where did X go?": `~/.claude/sweep/log.jsonl` has what was cleaned, when and why.
-- "Bring that chat back": `S restore <words from its title, project or id>`. If several match, it lists them.
+- "Bring that chat back": `S restore <words from its title, project or id>`. If several match, it lists them: ask which, then pass those ids.
 - Files Claude left inside projects (screenshots, reports, old builds) and unused code are the declutter skill's job: `/declutter claude`.
