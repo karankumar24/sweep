@@ -289,6 +289,10 @@ class Processes(Sandbox):
                 if "prefix" not in command:  # an option cut in two by a space is not recognised, so that one is asked about
                     self.assertEqual(self.verdict(ps((900, 1, 72, command)), {900: (555, "")}, g=self.guard(cwds={900: "/"}))[0], "safe")
 
+    def test_a_session_in_the_home_folder_does_not_claim_everything(self):
+        g = self.guard(live={sid(1): str(self.home)}, cwds={900: str(self.home / "code/app")})
+        self.assertEqual(self.verdict(ps((900, 1, 72, VITE)), {900: (555, "")}, g=g)[0], "safe")
+
     def test_what_else_would_stop_is_said(self):
         t = ps((900, 1, 72, "tmux new -d -s dev"), (901, 900, 72, "npm run dev"), (902, 900, 1, "vim notes.md"))
         self.assertIn("also stops npm, vim", self.find(t, {900: (555, "")})[900]["detail"])
@@ -453,7 +457,7 @@ class Worktrees(Sandbox):
         self.assertEqual(self.one()["verdict"], "keep")
         sh("git", "add", ".", cwd=path)
         sh("git", "commit", "-qm", "local", cwd=path)
-        self.assertIn("only on this Mac", "; ".join(self.one()["why"]))
+        self.assertIn("on no remote branch", "; ".join(self.one()["why"]))
 
     def test_hard_reasons(self):
         path = self.tree()
@@ -560,7 +564,9 @@ class Worktrees(Sandbox):
         age(path, 9)
         self.assertEqual(self.one()["verdict"], "safe")  # nothing was made there
         sh("git", "checkout", "-q", "--detach", cwd=path)
-        sh("git", "commit", "-q", "--allow-empty", "-m", "only here", cwd=path)
+        touch(path / "idea.txt")
+        sh("git", "add", ".", cwd=path)
+        sh("git", "commit", "-qm", "only here", cwd=path)
         sh("git", "checkout", "-q", "wt", cwd=path)
         age(path, 9)
         self.assertIn("1 commits made on no branch", "; ".join(self.one()["why"]))
@@ -607,6 +613,75 @@ class Worktrees(Sandbox):
         g = self.guard(live={sid(1): str(base / "feat")})
         self.assertIn(str(base / ".bare"), sweep.repos(g))
         self.assertEqual([i["verdict"] for i in sweep.find_worktrees(g, [str(base / ".bare")])], ["keep"])
+
+    def test_the_main_checkout_of_a_bare_repo_is_never_offered(self):
+        base = self.home / "code/proj"
+        sh("git", "clone", "-q", "--bare", self.origin, base / ".bare")
+        sh("git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=base / ".bare")
+        sh("git", "fetch", "-q", cwd=base / ".bare")
+        sh("git", "worktree", "add", "-q", base / "main", "main", cwd=base / ".bare")
+        sh("git", "worktree", "add", "-q", "-b", "feat", base / "feat", cwd=base / ".bare")
+        for head in (False, True):  # with and without a record of which branch is the main one
+            sh("git", "remote", "set-head", "origin", *(["main"] if head else ["-d"]), cwd=base / ".bare")
+            age(base, 9)
+            got = {Path(i["path"]).name: i for i in sweep.find_worktrees(self.guard(), [str(base / ".bare")])}
+            self.assertIn("the main checkout of its repo", got["main"]["why"])
+            self.assertEqual(got["feat"]["verdict"], "safe" if head else "ask", got["feat"]["why"])
+
+    def test_squash_merged_and_its_remote_branch_deleted(self):
+        path = self.tree()
+        touch(path / "new.txt", data=b"new\n")
+        sh("git", "add", ".", cwd=path)
+        sh("git", "commit", "-qm", "feature", cwd=path)
+        age(path, 9)
+        self.assertEqual(self.one()["verdict"], "keep")
+        touch(self.origin / "new.txt", data=b"new\n")
+        sh("git", "add", ".", cwd=self.origin)
+        sh("git", "commit", "-qm", "feature (#1)", cwd=self.origin)
+        sh("git", "fetch", "-q", cwd=self.repo)
+        self.assertEqual(self.one()["verdict"], "safe", self.one()["why"])
+
+    def test_one_a_handoff_note_names(self):
+        path = self.tree()
+        touch(self.claude / f"projects/p/{sid(1)}.jsonl", 9 * DAY, json.dumps(dict(cwd=str(self.repo)), separators=(",", ":")).encode())
+        for note in ("HANDOFF.md", ".delulu-handoff/1/handoff.md"):
+            f = touch(self.repo / note, data=f"carry on in {path}".encode())
+            self.assertEqual(self.one()["why"], ["a handoff note names it"], note)
+            f.unlink()
+
+    def test_jobs_write_the_home_folder_in_many_ways(self):
+        path, run = self.tree(), guard.run
+        for line in ("0 3 * * * ~/wt/job.sh", "0 3 * * * cd $HOME/wt && ./job.sh", "@daily cd ${HOME}/wt; ./job.sh", "0 3 * * * wt/job.sh", f"0 3 * * * {path}/job.sh"):
+            with mock.patch.object(guard, "run", lambda *a, **k: (line + "\n", True) if a[0] == "crontab" else run(*a, **k)):
+                self.assertEqual(self.one()["verdict"], "keep", line)
+        for line in ("# 0 3 * * * ~/wt/job.sh", "0 3 * * * ~/wt2/job.sh", "0 3 * * * /opt/wt/job.sh"):
+            with mock.patch.object(guard, "run", lambda *a, **k: (line + "\n", True) if a[0] == "crontab" else run(*a, **k)):
+                self.assertEqual(self.one()["verdict"], "safe", line)
+
+    def test_a_time_limit_does_not_leave_a_worktree_half_removed(self):
+        path, real = self.tree(), sweep.remove_worktree
+        self.tree("wt2")
+        self.call("scan")
+        before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)
+
+        def slow(it):
+            signal.raise_signal(signal.SIGTERM)
+            return real(it)
+        try:
+            with mock.patch.object(sweep, "remove_worktree", slow), self.assertRaises(SystemExit):
+                self.call("clean", *sorted(self.plan(), key=lambda k: self.plan()[k]["path"]))
+        finally:
+            signal.signal(signal.SIGTERM, before[0])
+            signal.signal(signal.SIGHUP, before[1])
+        self.assertEqual((path.exists(), (self.home / "wt2").exists()), (False, True))
+        self.assertIn("removed", sweep.state("log.jsonl").read_text())
+
+    def test_its_own_removals_are_not_reported_as_missing_folders(self):
+        path = self.tree()
+        touch(self.claude / f"projects/p/{sid(1)}.jsonl", 9 * DAY, json.dumps(dict(cwd=str(path)), separators=(",", ":")).encode())
+        self.call("scan")
+        self.assertIn("1 of 1 done", self.call("clean", "worktrees:safe")[1])
+        self.assertFalse([n for n in sweep.notes(self.guard(), [], {}) if "is gone" in n["text"]])
 
     def test_git_that_does_not_run_is_reported(self):
         self.tree()
@@ -859,7 +934,8 @@ class Scratch(Sandbox):
         self.assertEqual(self.find()[sid(1)]["verdict"], "safe")  # an empty folder that only has the name
         touch(d / "scratchpad/b/.git", data=b"gitdir: /gone/x")
         age(d, 9)
-        self.assertIn("could not be read", self.find()[sid(1)]["why"][0])
+        self.assertEqual(self.find()[sid(1)]["verdict"], "ask")
+        self.assertIn("no longer knows the checkout", self.find()[sid(1)]["why"][0])
 
     def test_a_worktree_in_here_is_judged_by_itself(self):
         origin, repo, d = self.tmp / "origin", self.home / "code/app", self.make(sid(1))

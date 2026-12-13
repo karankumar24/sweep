@@ -215,7 +215,7 @@ class Guard:
         self.self_id = self_id if self_id is not None else os.environ.get("CLAUDE_CODE_SESSION_ID", "")
         self.now = time.time()
         self.unchecked = []  # what could not be looked at, in words, for the report
-        self.mine, self._index, self._sessions, self._jobs, self._ran = {os.getpid()}, None, None, None, None
+        self.mine, self._index, self._sessions, self._jobs, self._ran, self._handoffs = {os.getpid()}, None, None, None, None, None
         self.cwds, self.opened, self.cwds_ok = self._open()
         if not self.cwds_ok:
             self.unchecked.append("which folders and files running programs are using (lsof failed)")
@@ -375,29 +375,54 @@ class Guard:
         if inside(home(), real) or (at and inside(at, real)) or real == os.sep:
             return ["holds your home folder or this session's folder"]  # before the checks below walk the whole disk
         why = [*self.off_limits(path), *self.in_use(path)]
-        if naming(path)(self.jobs()):
+        if self.scheduled(path):
             why.append("something that starts by itself (a login item or a cron job) uses it")
         if any(inside(k, path) for k in self.kept("nomove")):
             why.append("a project folder that must stay where it is")
         return why
 
+    def scheduled(self, path, base=None):
+        """Whether a login item or cron job uses path. base is the project it is in: a job may go there first and name only the rest."""
+        named, full = naming(path), os.path.realpath(path)
+        there = naming(base) if base else None
+        rest = [os.path.relpath(full, os.path.realpath(home()))] + ([os.path.relpath(full, os.path.realpath(base))] if base else [])
+        alone = [re.compile(r"(?<![\w./-])(?:\./)?" + re.escape(r) + r"(?![\w.-])") for r in rest]
+        for line in self.jobs():
+            if named(line) or (line.startswith("cron ") and alone[0].search(line)) or (there and there(line) and alone[1].search(line)):
+                return True  # cron starts in the home folder
+        return False
+
     def jobs(self):
-        """Every word of the owner's login items and cron table."""
+        """What the owner's login items and cron jobs run, one per line, with the home folder written out."""
         if self._jobs is None:
             def words(x):
                 return [w for v in (x.values() if isinstance(x, dict) else x) for w in words(v)] if isinstance(x, (dict, list)) else [str(x)]
-            out = [run("crontab", "-l")[0]]
+            out = ["cron " + x for x in run("crontab", "-l")[0].splitlines() if x.strip() and not x.lstrip().startswith("#")]
             for f in self.listed(home() / "Library/LaunchAgents", "your login items"):
                 try:
                     data = f.read_bytes()
                 except OSError:
                     continue
                 try:
-                    out += words(plistlib.loads(data))
+                    out.append(" ".join(words(plistlib.loads(data))))
                 except Exception:  # noqa: BLE001 - plistlib raises many kinds; then its text as it is
                     out.append(data.decode("utf-8", "replace"))
-            self._jobs = "\n".join(out)
+            self._jobs = [re.sub(r"(?<![\w/])~(?=/)|\$HOME\b|\$\{HOME\}", lambda _: str(home()), " ".join(x.split())) for x in out]
         return self._jobs
+
+    def handed_over(self, path):
+        """Whether a handoff note in a folder Claude has worked in names path: the next session will look for it."""
+        if self._handoffs is None:
+            self._handoffs = []
+            for folder in dict.fromkeys(worked_in()):
+                for f in (*Path(folder).glob("*[Hh][Aa][Nn][Dd]*[Oo][Ff][Ff]*.md"), *Path(folder).glob("*[Hh][Aa][Nn][Dd]*[Oo][Ff][Ff]*/**/*.md")):
+                    try:
+                        if f.stat().st_size < 2_000_000:
+                            self._handoffs.append(f.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        continue
+        named = naming(path)
+        return any(named(x) for x in self._handoffs)
 
     # What sessions talk about
 
@@ -422,17 +447,18 @@ class Guard:
         found = {k: [False, False, False] for k in needles}
         coded = {k: in_json(v) for k, v in needles.items()}
         ran = {k: [x for v in vs for x in in_json(v)] for k, vs in (calls or {}).items()}
-        loose = {k: re.compile(rb"(?<![\w.-])" + re.escape(v.encode()) + rb"(?![\w.-])") for k, v in (hints or {}).items()}
+        loose = {k: (v.encode(), re.compile(rb"(?<![\w.-])" + re.escape(v.encode()) + rb"(?![\w.-])")) for k, v in (hints or {}).items()}
         for _, live, f in self.chats(days) if needles else ():
             try:
                 data = f.read_bytes()
             except OSError:
                 data = None  # unreadable proves nothing, so it counts as naming everything
-            called = b"\n".join(x for x in data.splitlines() if b'"tool_use"' in x) if data and (ran or loose) else b""
+            wanted = data and (any(x in data for xs in ran.values() for x in xs) or (live and any(name in data for name, _ in loose.values())))
+            called = b"\n".join(x for x in data.splitlines() if b'"tool_use"' in x) if wanted else b""  # most chats need no closer look
             for k, texts in coded.items():
                 if data is None or any(v in data for v in texts) or any(v in called for v in ran.get(k, ())):
                     found[k][0 if live else 1] = True
-                elif live and k in loose and loose[k].search(called):
+                elif live and k in loose and loose[k][0] in called and loose[k][1].search(called):
                     found[k][2] = True
         return found
 

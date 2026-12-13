@@ -264,7 +264,7 @@ def process_item(g, table, root, members, kind, orphan, open_ports, starter, sta
         soft.append(f"it is working hard ({cpu:.0f}% CPU), so it may be a job you want finished")
     broad = ("/", str(home()))  # a program started from here says nothing about which project it belongs to
     session = next((s for s in (*g.live.values(), *g.unrecorded) for c in folders
-                    if s and (inside(c, s) or (c not in broad and inside(s, c)))), None)
+                    if s and s not in broad and (inside(c, s) or (c not in broad and inside(s, c)))), None)
     if session and not holder:
         soft.append(f"works in {short(session)}, where a session is running")
     if orphan and not starter:
@@ -359,7 +359,7 @@ def already_in(repo, base, commit):
 
 def find_worktrees(g, found=None, only=None):
     """Every worktree of the repos found, or just the one that was picked."""
-    out, listed = [], app_sessions(g)
+    trees = {}  # path: what worktree_item needs to know
     for repo in [only["repo"]] if only else repos(g) if found is None else found:
         listing, ok = git(repo, "worktree", "list", "--porcelain")
         if not ok:
@@ -367,12 +367,16 @@ def find_worktrees(g, found=None, only=None):
             continue
         base, has_base = git(repo, "rev-parse", "--abbrev-ref", "origin/HEAD")
         base = base if has_base and base != "origin/HEAD" else ""
-        blocks = [dict(line.partition(" ")[::2] for line in b.splitlines()) for b in listing.split("\n\n")[1:]]  # the first is the main checkout
-        trees = {f["worktree"]: f for f in blocks if f.get("worktree") and "bare" not in f and "prunable" not in f}
-        trees = {p: f for p, f in trees.items() if not only or p == only["path"]}
-        named = g.named_in_chats({p: p for p in trees}, calls={p: other_names(p) for p in trees}, hints={p: os.path.basename(p) for p in trees})
-        out += [worktree_item(g, repo, path, fields, base, named[path], listed) for path, fields in trees.items()]
-    return out
+        first, *blocks = [dict(line.partition(" ")[::2] for line in b.splitlines()) for b in listing.split("\n\n")]  # the first is the main checkout
+        # A bare repo has none, so the worktree on its main branch is what its owner works in.
+        main = {base.split("/", 1)[1]} if base else {"main", "master", git(repo, "symbolic-ref", "--short", "HEAD")[0]}
+        main = main if "bare" in first else set()
+        trees.update({p: (repo, f, base, main) for f in blocks if (p := f.get("worktree")) and "bare" not in f and "prunable" not in f
+                      and (not only or p == only["path"])})
+    # Once for all of them: a few days of chats can be hundreds of megabytes.
+    named = g.named_in_chats({p: p for p in trees}, calls={p: other_names(p) for p in trees}, hints={p: os.path.basename(p) for p in trees})
+    listed = app_sessions(g) if trees else []
+    return [worktree_item(g, repo, path, fields, base, named[path], listed, main) for path, (repo, fields, base, main) in trees.items()]
 
 
 def other_names(path):
@@ -385,16 +389,21 @@ PAUSED = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REV
 REBUILT = {"node_modules", ".next", ".turbo", ".vite", "__pycache__", ".DS_Store", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 
 
-def abandoned(path):
+def abandoned(path, base):
     """Commits made while on no branch that only this worktree still remembers. git forgets them when the worktree goes."""
     moves, ok = git(path, "reflog", "show", "--format=%gs", "HEAD")
     left = {m[1] for m in re.finditer(r"^checkout: moving from ([0-9a-f]{40}) to ", moves, re.M)} if ok else set()
+    left = {c for c in left if git(path, "rev-list", "--count", c, "--not", "--branches", "--remotes", "--tags")[0] != "0" and not (base and already_in(path, base, c))}
     count, ok = git(path, "rev-list", "--count", *left, "--not", "--branches", "--remotes", "--tags") if left else ("0", True)
     return int(count) if ok and count.isdigit() else len(left)
 
 
-def worktree_item(g, repo, path, fields, base, named=(False, False, False), listed=()):
+def worktree_item(g, repo, path, fields, base, named=(False, False, False), listed=(), main=()):
     hard, soft, status = g.holds(path), [], ""
+    if fields.get("branch", "").replace("refs/heads/", "") in main:
+        hard.append("the main checkout of its repo")
+    if g.handed_over(path):
+        soft.append("a handoff note names it")
     if named[0]:
         hard.append("a running session talks about it")
     elif named[2]:
@@ -432,9 +441,10 @@ def worktree_item(g, repo, path, fields, base, named=(False, False, False), list
     if changed:
         hard.append(f"{len(changed)} uncommitted file{'s' * (len(changed) > 1)}")
     unpushed, ok = git(path, "rev-list", "--count", "HEAD", "--not", "--remotes")
-    if not ok or unpushed != "0":
-        hard.append(f"{unpushed or '?'} commits that exist only on this Mac")
-    if (lost := abandoned(path)):
+    # After a squash merge the branch is often deleted on the remote, so its commits look unpushed although all they did is in base.
+    if not ok or (unpushed != "0" and not (base and already_in(path, base, "HEAD"))):
+        hard.append(f"{unpushed or '?'} commits that are on no remote branch")
+    if (lost := abandoned(path, base)):
         hard.append(f"{lost} commits made on no branch, which only this worktree remembers")
     private = sorted({name for x in lines if x.startswith("!! ") and not REBUILT & set((name := x[3:].strip('"').rstrip("/")).split("/"))})
     if private:
@@ -462,8 +472,9 @@ def worktree_item(g, repo, path, fields, base, named=(False, False, False), list
 
 def remove_worktree(it):
     """git refuses by itself when files are changed or untracked. The branch stays."""
+    # In a session of its own, so a time limit that ends sweep does not end git halfway and leave a worktree full of "deleted" files.
     r = subprocess.run((*guard.GIT, "-C", it["repo"], "worktree", "remove", it["path"]), capture_output=True, text=True, errors="replace",
-                       env=guard.environment())
+                       env=guard.environment(), start_new_session=True)
     if r.returncode == 0 and not os.path.lexists(it["path"]):
         return "removed" + ("" if it["title"].endswith("[no branch]") else ", its branch stays")
     return f"git stopped: {(r.stderr.strip().splitlines() or ['no reason given'])[-1][:200]}"
@@ -526,7 +537,10 @@ def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False, title
         if os.path.isdir(marker) and not os.listdir(marker):
             continue  # an empty folder that only has the name
         if not git(repo, "rev-parse", "--git-dir")[1]:
-            bad.append(f"a git repo inside could not be read: {os.path.relpath(repo, d)}")
+            if os.path.isfile(marker):
+                soft.append(f"its repo no longer knows the checkout {os.path.relpath(repo, d)}, so nothing shows whether it was changed")
+            else:
+                bad.append(f"a git repo inside could not be read: {os.path.relpath(repo, d)}")
             continue
         remotes, _ = git(repo, "config", "--get-regexp", r"^remote\..*\.url$")
         folders = [u[7:] if u.startswith("file://") else u for u in (line.split(" ", 1)[-1] for line in remotes.splitlines()) if u.startswith(("/", ".", "~", "file://"))]
@@ -539,9 +553,9 @@ def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False, title
             (soft if own else hard).append(f"a git repo inside runs a program on every file, so it was not checked: {os.path.relpath(repo, d)}")
             continue
         changed, ok = ("", True) if "/.git/modules/" in repo else git(repo, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all")
-        # A linked worktree shares its branches with a repo elsewhere, which keeps them. Only what is checked out here counts.
-        unpushed, counted = git(repo, "rev-list", "--count", "HEAD" if os.path.isfile(marker) and "/.git/modules/" not in git(
-            repo, "rev-parse", "--path-format=absolute", "--git-dir")[0] else "--all", "--not", "--remotes")
+        # A linked worktree shares its branches with a repo elsewhere, which keeps them. Only commits on no branch count there.
+        linked = os.path.isfile(marker) and "/.git/modules/" not in git(repo, "rev-parse", "--path-format=absolute", "--git-dir")[0]
+        unpushed, counted = git(repo, "rev-list", "--count", *(("HEAD", "--not", "--branches") if linked else ("--all", "--not")), "--remotes")
         if not ok or changed or not counted or unpushed != "0":
             (soft if own else hard).append(f"a git repo inside has work that is nowhere else: {os.path.relpath(repo, d)}")
     chats = glob.glob(str(claude_dir() / f"projects/*/{sid}.jsonl")) if sid else []
@@ -552,6 +566,8 @@ def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False, title
         soft.append(f"its session was active {ago(g.now - last)} ago" if not recent else "a chat from the last 3 days names it")
     if not own and g.used_here(f"{d.parent.name}/{d.name}"):
         soft.append("this session used it earlier")
+    if not own and g.handed_over(d):
+        soft.append("a handoff note names it")
     if not own and title:
         soft.append(f"its session \"{title}\" is still in the app's sidebar")
     note = g.named_in_memory(d.name)
@@ -868,8 +884,13 @@ def notes(g, found_repos, table=None):
                       f"The tool itself ({tool}) is not installed any more, so nothing maintains it")
             note(f"cache {name} {total // 5e8}", f"{name} cache: {size(total)} in {path}. {advice}.")
 
+    try:
+        log = [json.loads(x) for x in state("log.jsonl").read_text(encoding="utf-8").splitlines()]
+    except (OSError, ValueError):
+        log = []
+    ours = [x["path"] for x in log if isinstance(x, dict) and str(x.get("outcome")).startswith("removed") and isinstance(x.get("path"), str)]
     for folder in dict.fromkeys(worked_in()):
-        if not os.path.isdir(folder) and "/scratch-workspaces/" not in folder:
+        if not os.path.isdir(folder) and "/scratch-workspaces/" not in folder and not any(inside(folder, x) for x in ours):
             note(f"gone {folder}", f"{short(folder)} is gone, but Claude chats and memory still point to it. If you moved it, "
                  "sessions there will not open until it is back.")
 
@@ -997,9 +1018,15 @@ def clean(args):
     if stranger:
         print(f"{stranger} is not in the last scan. Nothing was cleaned.", file=sys.stderr)
         return 2
-    tally, chats, cleaned = [0, 0], {}, set()
-    for sig in (signal.SIGTERM, signal.SIGHUP):  # a time limit must end it the way Ctrl-C does, so a half-written archive is removed
-        signal.signal(sig, lambda *_: sys.exit(143))
+    tally, chats, cleaned, removing, stopped = [0, 0], {}, set(), [], []
+
+    def on_signal(*_):
+        """A time limit ends it the way Ctrl-C does, so a half-written archive is removed. A worktree that is going is finished first."""
+        stopped.append(True)
+        if not removing:
+            sys.exit(143)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_signal)
 
     def tell(key, outcome):
         """Say it and log it right away: if this is cut short, what was already done is on record."""
@@ -1031,7 +1058,11 @@ def clean(args):
         elif was["group"] == "processes":
             tell(key, stop(now["members"]))
         elif was["group"] == "worktrees":
+            removing.append(key)
             tell(key, remove_worktree(now))
+            removing.clear()
+            if stopped:
+                sys.exit(143)
         elif not trashable:
             tell(key, "left alone: the Trash tool needs macOS 15 or later")
         elif was["group"] == "chats":
