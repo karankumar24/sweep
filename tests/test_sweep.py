@@ -883,6 +883,19 @@ class Chats(Sandbox):
             self.assertIn("No space left", self.call("clean", "chats:safe")[1])
         self.assertEqual((f.exists(), os.listdir(self.home / "Archives/claude-chats")), (True, []))
 
+    def test_another_sweeps_archive_is_never_touched(self):
+        f = self.chat(1)
+        self.call("scan")
+        opened = os.open
+
+        def race(path, flags, *rest):
+            if str(path).endswith(".tgz") and flags & os.O_EXCL:
+                touch(path, data=b"theirs")
+            return opened(path, flags, *rest)
+        with mock.patch.object(sweep.os, "open", race):
+            self.assertIn("NOT DONE", self.call("clean", "chats:safe")[1])
+        self.assertEqual((f.exists(), [x.read_bytes() for x in (self.home / "Archives/claude-chats").iterdir()]), (True, [b"theirs"]))
+
     def test_many_chats_are_looked_at_once(self):
         for n in range(1, 9):
             self.chat(n, extra=False)

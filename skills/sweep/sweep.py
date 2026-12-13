@@ -595,17 +595,18 @@ def pack(items):
         n += 1
     target = Path(f"{base}{f'-{n}' if n else ''}.tgz")
     index = target.with_name(target.name.replace(".tgz", ".index.txt"))
+    made = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # fails, outside the cleanup below, if another sweep has just made it
     try:
-        return target, fill(target, index, items, names, before)
+        return target, fill(made, target, index, items, names, before)
     except BaseException:
         target.unlink(missing_ok=True)  # our own unfinished archive; the originals are untouched
         index.unlink(missing_ok=True)
         raise
 
 
-def fill(target, index, items, names, before):
+def fill(made, target, index, items, names, before):
     """Write and check the archive, then its index. Returns the files that changed meanwhile."""
-    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
+    with os.fdopen(made, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
         for name in names:
             try:
                 tar.inodes.clear()  # store every file whole, also ones that share their content through a hard link
