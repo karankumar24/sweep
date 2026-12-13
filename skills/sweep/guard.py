@@ -8,10 +8,12 @@ Two kinds of reason:
 A check that could not run is a hard reason: an unmeasured thing is not a free thing.
 """
 import bisect
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -39,20 +41,38 @@ def claude_dir():
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or home() / ".claude").expanduser()
 
 
+def here():
+    """This process's folder, or "" when it has been deleted."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return ""
+
+
+def environment(extra=None):
+    """What every command runs with: numbers and dates in one fixed form, names in UTF-8 (without it lsof prints "é" as
+    "\\xc3\\xa9" and no path matches), and a git that looks only at the repo it is pointed at and never goes online."""
+    fixed = dict(LC_TIME="C", LC_NUMERIC="C", LC_CTYPE="UTF-8" if sys.platform == "darwin" else "C.UTF-8",
+                 GIT_ALLOW_PROTOCOL="none", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    elsewhere = {"LC_ALL", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_EXTERNAL_DIFF"}
+    return {**{k: v for k, v in os.environ.items() if k not in elsewhere}, **fixed, **(extra or {})}
+
+
 def run(*args, env=None, timeout=60):
     """(stdout, ok). ok is False when the command could not run or failed, so callers can tell "nothing" from "unknown"."""
-    # Numbers and dates in one fixed form, names in UTF-8: without it lsof prints "é" as "\\xc3\\xa9" and no path matches.
-    fixed = dict(LC_TIME="C", LC_NUMERIC="C", LC_CTYPE="UTF-8" if sys.platform == "darwin" else "C.UTF-8")
     try:
         r = subprocess.run([str(a) for a in args], text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout,
-                           env={**{k: v for k, v in os.environ.items() if k != "LC_ALL"}, **fixed, **(env or {})})
+                           env=environment(env))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return "", False
     return r.stdout, r.returncode == 0
 
 
-# Takes no optional locks, so it never gets in the way of a session committing in the same repo, and runs no hook or file watcher.
-GIT = ("git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# Takes no optional locks, so it never gets in the way of a session committing in the same repo, and runs no hook, file watcher or
+# signature check.
+GIT = ("git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false",
+       "-c", "log.showSignature=false")
 
 
 def git(repo, *args, env=None):
@@ -65,6 +85,33 @@ def runs_filters(repo):
     """Whether the repo's own config names a program git runs on file contents. The owner's own git config is trusted."""
     out, _ = git(repo, "config", "--show-scope", "--get-regexp", r"^filter\..*\.(clean|process)$")
     return any(line.startswith(("local", "worktree")) for line in out.splitlines())
+
+
+def unescaped(text):
+    """A path as it is on disk, from how lsof prints characters it thinks cannot be shown: "\\xe2\\x80\\x8d", "\\n", "^G"."""
+    def one(m):
+        if m[1]:
+            return bytes([int(m[1], 16)])
+        return {b"\\": b"\\", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t"}[m[2]] if m[2] else bytes([m[3][0] ^ 64])
+    return re.sub(rb"\\x([0-9a-f]{2})|\\([\\bfnrt])|\^([@-_?])", one, text.encode("utf-8", "replace")).decode("utf-8", "replace")
+
+
+def spellings(path):
+    """The ways a program or a chat writes this path in full."""
+    out = {str(path), os.path.realpath(path)}
+    return out | {p[len("/private"):] for p in out if p.startswith(("/private/tmp/", "/private/var/"))}
+
+
+def naming(path):
+    """A test for whether a text names path or something in it. The path must end there: ".../s/101" does not name ".../s/10".
+    ps rewrites characters it cannot show, so those match anything."""
+    simple, odd = [], []
+    for p in spellings(path):
+        if p.isascii() and p.isprintable():
+            simple.append((p, re.compile(re.escape(p) + r"(?![\w.-])")))
+        else:
+            odd.append(re.compile("".join(re.escape(x) if i % 2 == 0 else ".{1,80}?" for i, x in enumerate(re.split(r"([^ -~]+)", p))) + r"(?![\w.-])", re.S))
+    return lambda text: any(p in text and full.search(text) for p, full in simple) or any(full.search(text) for full in odd)
 
 
 def inside(path, folder):
@@ -168,7 +215,7 @@ class Guard:
         self.self_id = self_id if self_id is not None else os.environ.get("CLAUDE_CODE_SESSION_ID", "")
         self.now = time.time()
         self.unchecked = []  # what could not be looked at, in words, for the report
-        self.mine, self._index, self._sessions = {os.getpid()}, None, None
+        self.mine, self._index, self._sessions, self._jobs, self._ran = {os.getpid()}, None, None, None, None
         self.cwds, self.opened, self.cwds_ok = self._open()
         if not self.cwds_ok:
             self.unchecked.append("which folders and files running programs are using (lsof failed)")
@@ -196,10 +243,11 @@ class Guard:
                 elif line[:1] == "f":
                     kind = line[1:]
                 elif line[:2] == "n/" and pid is not None:
+                    name, real = line[1:], unescaped(line[1:])
                     if kind == "cwd":
-                        cwds[pid] = line[1:]
+                        cwds[pid] = name if name == real or os.path.exists(name) else real
                     else:
-                        opened.append((pid, line[1:]))
+                        opened += [(pid, x) for x in {name, real}]
         return cwds, [x for x in opened if x[0] != os.getpid()], os.getpid() in cwds  # seeing ourselves is the real test
 
     def _live(self):
@@ -216,9 +264,9 @@ class Guard:
         if not ok:
             self.unchecked.append("which Claude sessions are running (ps failed)")
         live, recorded = {}, set()
-        for f in (claude_dir() / "sessions").glob("*.json"):
+        for f in self.listed(claude_dir() / "sessions", "which Claude sessions are running"):
             try:
-                d = json.loads(f.read_text())
+                d = json.loads(f.read_text(encoding="utf-8"))
                 pid, sid = int(d["pid"]), d["sessionId"]
                 # The program's name alone cannot say a session is dead: Claude Code runs under several. A program that started after
                 # the record was made can: the pid was reused.
@@ -229,7 +277,7 @@ class Guard:
                 live[sid] = d.get("cwd") or ""
                 recorded.add(pid)
         if self.self_id:
-            live.setdefault(self.self_id, os.getcwd())
+            live.setdefault(self.self_id, here())
         mine, pid = {os.getpid()}, os.getppid()
         while pid > 1 and pid not in mine:
             mine.add(pid)
@@ -237,13 +285,26 @@ class Guard:
         self.mine = mine
         return live, [self.cwds.get(p, "") for p in claudes if p not in recorded], [(p, c) for p, c in commands.items() if p not in mine]
 
+    def listed(self, folder, what):
+        """What is in a folder. One that is there but cannot be read is reported, because a search would call it empty."""
+        try:
+            return sorted(Path(folder).iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except OSError:
+            self.unchecked.append(f"{what} ({short(folder)} cannot be read)")
+            return []
+
     # What is off limits
 
     def _keeps(self):
         """(lines of ~/.claude/sweep/keep/*.txt, whether all of them were understood): "path /abs", "nomove /abs", "port 5266",
-        "pid 1234". A # at the start or after a space begins a comment."""
-        out, fine = [], True
-        for f in sorted((claude_dir() / "sweep/keep").glob("*.txt")):
+        "pid 1234". A # at the start or after a space begins a comment. The list in ~/.claude counts under every config folder."""
+        before, out = len(self.unchecked), []
+        folders = dict.fromkeys(os.path.realpath(d / "sweep/keep") for d in (claude_dir(), home() / ".claude"))
+        files = [f for d in folders for f in self.listed(d, "the keep list, so nothing can be cleaned until it is fixed") if f.suffix == ".txt"]
+        fine = len(self.unchecked) == before
+        for f in files:
             try:
                 lines = f.read_text(encoding="utf-8").splitlines()
             except (OSError, UnicodeDecodeError):
@@ -254,8 +315,8 @@ class Guard:
                 kind, _, value = re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip().partition(" ")
                 value = value.strip()
                 if kind in ("path", "nomove") and value.startswith(("/", "~")):
-                    out.append((kind, os.path.realpath(os.path.expanduser(value)), f.name))
-                elif kind in ("port", "pid") and value.isdigit():
+                    out.append((kind, os.path.realpath(meant(os.path.expanduser(value))), f.name))
+                elif kind in ("port", "pid") and re.fullmatch("[0-9]+", value):
                     out.append((kind, int(value), f.name))
                 elif kind:
                     self.unchecked.append(f"a line in {f.name} that makes no sense, so nothing can be cleaned until it is fixed: {line.strip()[:60]}")
@@ -294,10 +355,8 @@ class Guard:
                     break
                 if pid not in skip:
                     return [f"a running program (pid {pid}) is using it"]
-        # The path must end there: ".../s/101" does not hold ".../s/10".
-        ends = r"(?![\w.-])"
-        spellings = {str(path), real, real.replace("/private/tmp/", "/tmp/", 1)}
-        pid = next((p for p, c in self.commands if p not in skip and any(x in c and re.search(re.escape(x) + ends, c) for x in spellings)), None)
+        named = naming(path)
+        pid = next((p for p, c in self.commands if p not in skip and named(c)), None)
         return [f"a running program (pid {pid}) is using it"] if pid else []
 
     def in_use(self, path):
@@ -312,13 +371,30 @@ class Guard:
 
     def holds(self, path):
         """Every hard reason to leave path alone."""
-        real = os.path.realpath(path)
-        if inside(home(), real) or inside(os.getcwd(), real) or real == os.sep:
+        real, at = os.path.realpath(path), here()
+        if inside(home(), real) or (at and inside(at, real)) or real == os.sep:
             return ["holds your home folder or this session's folder"]  # before the checks below walk the whole disk
         why = [*self.off_limits(path), *self.in_use(path)]
+        if naming(path)(self.jobs()):
+            why.append("something that starts by itself (a login item or a cron job) uses it")
         if any(inside(k, path) for k in self.kept("nomove")):
             why.append("a project folder that must stay where it is")
         return why
+
+    def jobs(self):
+        """Every word of the owner's login items and cron table."""
+        if self._jobs is None:
+            def words(x):
+                return [w for v in (x.values() if isinstance(x, dict) else x) for w in words(v)] if isinstance(x, (dict, list)) else [str(x)]
+            out = [run("crontab", "-l")[0]]
+            for f in self.listed(home() / "Library/LaunchAgents", "your login items"):
+                try:
+                    with open(f, "rb") as fh:
+                        out += words(plistlib.load(fh))
+                except Exception:  # noqa: BLE001 - plistlib raises many kinds, and a file it cannot read starts nothing
+                    continue
+            self._jobs = "\n".join(out)
+        return self._jobs
 
     # What sessions talk about
 
@@ -336,50 +412,65 @@ class Guard:
                 except OSError:
                     continue
 
-    def named_in_chats(self, needles, days=3, calls=None):
-        """{key: (named in a live session, named in a recent one)} for needles {key: text}. calls {key: text} are looked for only in
-        what a session ran, because another session's scan prints those spellings in its output."""
-        found = {k: [False, False] for k in needles}
-        coded = {k: v.encode() for k, v in needles.items()}
-        ran = {k: v.encode() for k, v in (calls or {}).items()}
+    def named_in_chats(self, needles, days=3, calls=None, hints=None):
+        """{key: [named in a live session, named in a recent one, maybe named in a live one]} for needles {key: text}. calls
+        {key: texts} are looked for only in what a session ran, because another session's scan prints those spellings in its output.
+        hints {key: name} are last folder names, for "cd ../wt"."""
+        found = {k: [False, False, False] for k in needles}
+        coded = {k: in_json(v) for k, v in needles.items()}
+        ran = {k: [x for v in vs for x in in_json(v)] for k, vs in (calls or {}).items()}
+        loose = {k: re.compile(rb"(?<![\w.-])" + re.escape(v.encode()) + rb"(?![\w.-])") for k, v in (hints or {}).items()}
         for _, live, f in self.chats(days) if needles else ():
             try:
                 data = f.read_bytes()
             except OSError:
                 data = None  # unreadable proves nothing, so it counts as naming everything
-            for k, v in coded.items():
-                if data is None or v in data or (k in ran and ran[k] in data and in_a_call(data.splitlines(), ran[k])):
+            called = b"\n".join(x for x in data.splitlines() if b'"tool_use"' in x) if data and (ran or loose) else b""
+            for k, texts in coded.items():
+                if data is None or any(v in data for v in texts) or any(v in called for v in ran.get(k, ())):
                     found[k][0 if live else 1] = True
+                elif live and k in loose and loose[k].search(called):
+                    found[k][2] = True
         return found
 
-    def used_here(self, text):
-        """Whether this session or one of its subagents ran something that names text. Only calls count: results include the
-        scan's output."""
-        root = claude_dir() / "projects"
-        for pattern in (f"*/{self.self_id}.jsonl", f"*/{self.self_id}/subagents/**/*.jsonl") if self.self_id else ():
-            for f in root.glob(pattern):
-                try:
-                    with open(f, "rb") as lines:
-                        if in_a_call(lines, text.encode()):
-                            return True
-                except OSError:
-                    return True
-        return False
+    def used_here(self, *texts):
+        """Whether this session or one of its subagents ran something that names one of texts. Only calls count: results include
+        the scan's output."""
+        if self._ran is None:
+            self._ran = []
+            for pattern in (f"*/{self.self_id}.jsonl", f"*/{self.self_id}/subagents/**/*.jsonl") if SESSION_ID.fullmatch(self.self_id) else ():
+                for f in (claude_dir() / "projects").glob(pattern):
+                    try:
+                        with open(f, "rb") as lines:
+                            self._ran += [x for x in lines if b'"tool_use"' in x]
+                    except OSError:
+                        self._ran.append(None)
+        coded = [v for t in texts for v in in_json(t)]
+        return any(x is None or any(v in x for v in coded) for x in self._ran)
 
     def named_in_memory(self, text):
         """The first Claude memory file that names text, or that cannot be read."""
-        for f in claude_dir().glob("projects/*/memory/*.md"):
+        for f in claude_dir().glob("projects/*/memory/**/*.md"):
             try:
-                if text.casefold() in f.read_text(errors="replace").casefold():
+                if text.casefold() in f.read_text(encoding="utf-8", errors="replace").casefold():
                     return f
             except OSError:
                 return f
         return None
 
 
-def in_a_call(lines, text):
-    """Whether a tool call in these chat lines holds text."""
-    return any(text in line and b'"tool_use"' in line for line in lines)
+def in_json(text):
+    """How a chat file writes text: as it is, or with JSON's escapes."""
+    return {x.encode("utf-8", "replace") for x in (text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1])}
+
+
+def meant(path):
+    """The folder a keep line means. People escape spaces as in a shell, or write a note after the path: then it is the longest
+    beginning that exists."""
+    if os.path.lexists(path):
+        return path
+    words = path.replace("\\ ", " ").split(" ")
+    return next((p for n in range(len(words), 0, -1) if os.path.lexists(p := " ".join(words[:n]).rstrip(" \u00a0")) and p != os.sep), path)
 
 
 def marked_above(path):
@@ -417,9 +508,13 @@ def write_private(path, text):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")  # two sessions may write at once; mkstemp makes it private
-    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 # The scan, pick, prove again, act contract both scripts share
@@ -436,29 +531,34 @@ def judge(hard, soft, proof):
 
 
 def read_json(path, default):
+    """What a file of ours holds, or default when it is missing, broken or not the same kind of thing."""
     try:
-        return json.loads(Path(path).read_text())
+        found = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return default
+    return found if isinstance(found, type(default)) and (not isinstance(default, dict) or default.keys() <= found.keys()) else default
 
 
 def plan_file(folder):
     """Each session has its own plan, so one session's scan can never change what another session's "all the safe ones" means."""
-    who = re.sub(r"[^\w-]", "", os.environ.get("CLAUDE_CODE_SESSION_ID", "")) or "terminal"
+    who = re.sub(r"[^\w-]", "", os.environ.get("CLAUDE_CODE_SESSION_ID", ""))[:80] or "terminal"
     return Path(folder) / "plans" / f"{who}.json"
 
 
 def save_plan(path, plan):
     for old in path.parent.glob("*.json"):
-        if time.time() - old.stat().st_mtime > DAY:
-            old.unlink()  # our own file, useless after PLAN_HOURS
+        try:
+            if time.time() - old.stat().st_mtime > DAY:
+                old.unlink()  # our own file, useless after PLAN_HOURS
+        except OSError:
+            continue  # another scan just did it
     write_private(path, json.dumps({**plan, "made": time.time()}))
 
 
 def load_plan(path):
     """The last scan, if the owner can still remember what it showed."""
-    plan = read_json(path, None)
-    return plan if plan and 0 <= time.time() - plan["made"] < PLAN_HOURS * 3600 else None
+    plan = read_json(path, dict(items=[], shown=[], made=0))
+    return plan if 0 <= time.time() - plan["made"] < PLAN_HOURS * 3600 else None
 
 
 def pick(plan, ids):
@@ -492,17 +592,24 @@ def objection(was, now, unchecked=()):
 
 
 def reason_kinds(it):
-    """Reasons without their numbers, so "47 hours ago" turning into "2 days ago" does not look like news."""
-    return [re.sub(r"[\d.]+(?: (?:minutes|hours|days))?", "#", w) for w in it["why"]] if it["verdict"] == "ask" else []
+    """Reasons without their ages and amounts, so "47 hours ago" turning into "2 days ago" does not look like news."""
+    return [re.sub(r"\b[\d.]+(?: (?:minutes|hours|days)\b|% CPU)", "#", w) for w in it["why"]] if it["verdict"] == "ask" else []
 
 
 def record(path, entry):
-    """A log of what was cleaned and why, for the day someone asks where a thing went. Keeps the last 500."""
-    try:
-        lines = path.read_text().splitlines()[-499:]
-    except OSError:
-        lines = []
-    write_private(path, "\n".join([*lines, json.dumps(entry)]) + "\n")
+    """A log of what was cleaned and why, for the day someone asks where a thing went. Keeps the last 500. Two sessions may write
+    at once, so it is locked."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "r+", encoding="utf-8", errors="replace") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(entry) + "\n")
+        f.flush()
+        f.seek(0)
+        lines = f.readlines()
+        if len(lines) > 600:
+            f.seek(0)
+            f.truncate()
+            f.writelines(lines[-500:])
 
 
 # Where Claude has worked
@@ -514,7 +621,7 @@ def worked_in():
         newest = sorted(project.glob("*.jsonl"), key=lambda f: f.stat().st_mtime if f.exists() else 0)[-3:]
         for f in reversed(newest):
             try:
-                with open(f, errors="replace") as lines:
+                with open(f, encoding="utf-8", errors="replace") as lines:
                     folder = next((m[1] for _, line in zip(range(400), lines) if (m := re.search(r'"cwd":"((?:[^"\\]|\\.)*)"', line))), None)
             except OSError:
                 continue

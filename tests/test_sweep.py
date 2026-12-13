@@ -250,8 +250,48 @@ class Processes(Sandbox):
                     "node /x/node_modules/typescript/lib/tsc.js --watch"):
             self.assertTrue(sweep.known_kind(yes), yes)
         for no in ("/Users/me/llm/serve --model x", "/usr/bin/python3 /x/job.py /Users/me/ms-playwright/data", "/usr/bin/python3 /Users/me/blender -b",
-                   "node /x/job.js /y/node_modules/.bin/vite", "node /x/job.js y/node_modules/.bin/vite", "/bin/bash /x/run.sh y/node_modules/.bin/vite"):
+                   "node /x/job.js /y/node_modules/.bin/vite", "node /x/job.js y/node_modules/.bin/vite", "/bin/bash /x/run.sh y/node_modules/.bin/vite",
+                   "/usr/bin/tar czf x.tgz y/node_modules/vite"):
             self.assertFalse(sweep.known_kind(no), no)
+
+    def test_a_strange_command_line_cannot_hang_the_scan(self):
+        started = time.monotonic()
+        for command in ("npm " + "-C x " * 60 + "q", "node " + "-r " * 60, "/a b" * 3000, "npx " + "--x " * 5000):
+            sweep.known_kind(command)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_program_that_may_still_be_working_is_asked_about(self):
+        away = ([(901, "192.168.1.2:52000->162.159.135.232:443")], True)
+        cases = {
+            "a bot with a connection": (ps((900, 1, 72, "npm start"), (901, 900, 72, "node bot.js")), dict(talk=away), "connected to 162.159"),
+            "a quiet render": (ps((900, 1, 72, "/Applications/Blender.app/Contents/MacOS/Blender -b f.blend -a")), {}, "background render"),
+            "awake for a job": (ps((900, 1, 72, "caffeinate -i -w 901"), (901, 1, 72, "python3 train.py")), {}, "still running"),
+            "a tunnel": (ps((900, 1, 72, VITE), (700, 1, 72, "/opt/x/cloudflared tunnel --url http://localhost:5173")), dict(listen=([(900, "127.0.0.1:5173")], True)), "cloudflared"),
+        }
+        for name, (table, kw, words) in cases.items():
+            with self.subTest(name):
+                verdict, why = self.verdict(table, {900: (555, "")}, **kw)
+                self.assertEqual(verdict, "ask")
+                self.assertIn(words, why)
+        self.assertEqual(self.verdict(ps((900, 1, 72, "caffeinate -i -w 901")), {900: (555, "")})[0], "safe")  # that job is gone
+        home = ([(900, "127.0.0.1:52000->127.0.0.1:5432")], True)
+        self.assertEqual(self.verdict(ps((900, 1, 72, VITE)), {900: (555, "")}, talk=home)[0], "safe")
+
+    def test_a_folder_named_only_in_the_command_counts(self):
+        app = self.tmp / "my app"
+        app.mkdir()
+        for command in (f"python3 -m http.server 8000 --directory {app}", f"npm --prefix={app} run dev", f"{VITE} {app}"):
+            with self.subTest(command):
+                self.keep(f"path {app}")
+                self.assertEqual(self.verdict(ps((900, 1, 72, command)), {900: (555, "")}, g=self.guard(cwds={900: "/"}))[0], "keep")
+                self.keep()
+                self.assertEqual(self.verdict(ps((900, 1, 72, command)), {900: (555, "")}, g=self.guard(cwds={900: "/"}, live={sid(1): str(app)}))[0], "ask")
+                if "prefix" not in command:  # an option cut in two by a space is not recognised, so that one is asked about
+                    self.assertEqual(self.verdict(ps((900, 1, 72, command)), {900: (555, "")}, g=self.guard(cwds={900: "/"}))[0], "safe")
+
+    def test_what_else_would_stop_is_said(self):
+        t = ps((900, 1, 72, "tmux new -d -s dev"), (901, 900, 72, "npm run dev"), (902, 900, 1, "vim notes.md"))
+        self.assertIn("also stops npm, vim", self.find(t, {900: (555, "")})[900]["detail"])
 
     def test_a_marker_in_a_folder_above_protects_a_server(self):
         (self.tmp / "app/web").mkdir(parents=True)
@@ -333,6 +373,21 @@ class RealProcesses(Sandbox):
         for lang in ("", "C", "en_US.UTF-8"):
             with mock.patch.dict(os.environ, LANG=lang):
                 self.assertTrue(any("using it" in w for w in guard.Guard().holds(spot)), lang)
+
+    def test_names_that_ps_and_lsof_rewrite(self):
+        for name in ("\U0001f469\u200d\U0001f4bb app", "new\nline", "tab\tx", "back\\slash", "\u65e5\u672c", "plain"):
+            spot = self.tmp / "odd" / name
+            spot.mkdir(parents=True)
+            self.orphan(cwd=spot)
+            p = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)", str(self.tmp / "named" / name / "f.py")], cwd="/")
+            self.own.add(p.pid)
+            self.addCleanup(lambda p=p: (self.end(p.pid), p.wait()))
+        time.sleep(0.4)
+        g = guard.Guard()
+        for top in ("odd", "named"):
+            for spot in (self.tmp / "odd").iterdir():
+                self.assertTrue(g.programs(self.tmp / top / spot.name), (top, ascii(spot.name)))
+        self.assertEqual(g.programs(self.tmp / "odd/other"), [])
 
     def test_an_open_file_or_a_command_line_protects_too(self):
         spot = self.tmp / "scratchy"
@@ -471,6 +526,122 @@ class Worktrees(Sandbox):
         self.assertIn("changed since the scan", self.call("clean", next(iter(self.plan())))[1])
         self.assertTrue(path.exists())
 
+    def test_one_inside_another_keeps_both(self):
+        outer = self.tree("a")
+        with open(self.repo / ".git/info/exclude", "a") as f:
+            f.write(".claude/worktrees/\n")
+        for inner, how in ((outer / ".claude/worktrees/b", ("worktree", "add", "-q", "-b", "b")), (outer / "node_modules/x", ("init", "-q"))):
+            with self.subTest(str(inner)):
+                sh("git", *how, inner, cwd=self.repo)
+                touch(inner / "precious.txt", data=b"uncommitted")
+                age(outer, 9)
+                got = {Path(i["path"]).name: i for i in sweep.find_worktrees(self.guard(), [str(self.repo)])}["a"]
+                self.assertEqual(got["verdict"], "keep")
+                self.assertIn("another git repo or worktree is inside", "; ".join(got["why"]))
+                subprocess.run(["/bin/rm", "-rf", inner])
+                sh("git", "worktree", "prune", cwd=self.repo)
+
+    def test_a_session_in_the_apps_sidebar_keeps_its_worktree(self):
+        path = self.tree()
+        record = self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json"
+        for archived, verdict in ((False, "keep"), (True, "safe")):
+            touch(record, data=json.dumps(dict(sessionId="local_1", cliSessionId=sid(1), title="Cart", isArchived=archived, cwd=str(path / "web"))).encode())
+            self.assertEqual(self.one()["verdict"], verdict)
+        record.parent.chmod(0)
+        try:
+            self.assertEqual(self.one()["verdict"], "ask")
+        finally:
+            record.parent.chmod(0o755)
+
+    def test_commits_made_on_no_branch_are_work(self):
+        path = self.tree()
+        sh("git", "checkout", "-q", "--detach", "origin/main", cwd=path)
+        sh("git", "checkout", "-q", "wt", cwd=path)
+        age(path, 9)
+        self.assertEqual(self.one()["verdict"], "safe")  # nothing was made there
+        sh("git", "checkout", "-q", "--detach", cwd=path)
+        sh("git", "commit", "-q", "--allow-empty", "-m", "only here", cwd=path)
+        sh("git", "checkout", "-q", "wt", cwd=path)
+        age(path, 9)
+        self.assertIn("1 commits made on no branch", "; ".join(self.one()["why"]))
+
+    def test_a_merge_program_is_neither_run_nor_believed(self):
+        path, trap = self.tree(), self.tmp / "ran"
+        touch(path / "a.txt", data=b"wt\n")
+        sh("git", "commit", "-qam", "wt", cwd=path)
+        sh("git", "push", "-q", "origin", "wt", cwd=path)
+        touch(self.origin / "a.txt", data=b"main\n")
+        sh("git", "commit", "-qam", "m", cwd=self.origin)
+        sh("git", "fetch", "-q", cwd=self.repo)
+        sh("git", "config", "merge.ours.driver", f"touch {trap}", cwd=self.repo)
+        (self.repo / ".git/info/attributes").write_text("* merge=ours\n")
+        age(path, 9)
+        self.assertEqual((self.one()["verdict"], trap.exists()), ("ask", False))
+
+    def test_a_scan_never_goes_online(self):
+        for key in ("allowFilter", "allowAnySHA1InWant"):
+            sh("git", "config", f"uploadpack.{key}", "true", cwd=self.origin)
+        part, trap, up = self.home / "code/part", self.tmp / "contacted", self.tmp / "up.sh"
+        sh("git", "clone", "-q", "--filter=blob:none", f"file://{self.origin}", part)
+        path = self.home / "pw"
+        sh("git", "worktree", "add", "-q", "-b", "pw", path, cwd=part)
+        touch(path / "a.txt", data=b"wt\n")
+        sh("git", "commit", "-qam", "wt", cwd=path)
+        sh("git", "push", "-q", "origin", "pw", cwd=path)
+        touch(self.origin / "a.txt", data=b"main\n")
+        sh("git", "commit", "-qam", "m", cwd=self.origin)
+        sh("git", "fetch", "-q", cwd=part)
+        up.write_text(f'#!/bin/sh\ntouch {trap}\nexec git-upload-pack "$@"\n')
+        up.chmod(0o755)
+        sh("git", "config", "remote.origin.uploadpack", up, cwd=part)
+        age(path, 9)
+        got = sweep.find_worktrees(self.guard(), [str(part)])
+        self.assertEqual(([i["verdict"] for i in got], trap.exists()), (["ask"], False))
+
+    def test_a_bare_repo_with_worktrees_beside_it(self):
+        base = self.home / "code/proj"
+        sh("git", "clone", "-q", "--bare", self.origin, base / ".bare")
+        (base / ".git").write_text("gitdir: ./.bare\n")
+        sh("git", "worktree", "add", "-q", "-b", "feat", base / "feat", cwd=base)
+        age(base / "feat", 9)
+        g = self.guard(live={sid(1): str(base / "feat")})
+        self.assertIn(str(base / ".bare"), sweep.repos(g))
+        self.assertEqual([i["verdict"] for i in sweep.find_worktrees(g, [str(base / ".bare")])], ["keep"])
+
+    def test_git_that_does_not_run_is_reported(self):
+        self.tree()
+        fake = touch(self.tmp / "bin/git", data=b"#!/bin/sh\nexit 69\n")
+        fake.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=f"{fake.parent}:{os.environ['PATH']}"):
+            out = self.call("scan")[1]
+        self.assertIn("git itself does not run", out)
+        self.assertNotIn("Nothing to clean", out)
+
+    def test_only_the_picked_one_is_looked_at_again(self):
+        for n in range(4):
+            self.tree(f"w{n}")
+        self.call("scan")
+        with mock.patch.object(sweep, "worktree_item", side_effect=sweep.worktree_item) as looked:
+            self.assertIn("4 of 4 done", self.call("clean", "worktrees:safe")[1])
+        self.assertEqual(looked.call_count, 4)
+
+    def test_a_deleted_working_folder_does_not_stop_the_scan(self):
+        self.tree()
+        gone, back = self.tmp / "gone", os.getcwd()
+        gone.mkdir()
+        os.chdir(gone)
+        gone.rmdir()
+        try:
+            self.assertIn("1 safe to clean", self.call("scan")[1])
+        finally:
+            os.chdir(back)
+
+    def test_a_login_item_that_uses_it(self):
+        path = self.tree()
+        touch(self.home / "Library/LaunchAgents/x.plist", data=f"""<?xml version="1.0"?><plist version="1.0"><dict><key>ProgramArguments</key><array>
+            <string>/bin/sh</string><string>{path}/a.txt</string></array></dict></plist>""".encode())
+        self.assertIn("starts by itself", "; ".join(self.one()["why"]))
+
     def test_a_paused_rebase_is_kept(self):
         path = self.tree()
         Path(sh("git", "rev-parse", "--path-format=absolute", "--git-dir", cwd=path), "rebase-merge").mkdir()
@@ -488,6 +659,16 @@ class Worktrees(Sandbox):
         self.assertEqual(self.one(live={sid(1): "/elsewhere"})["verdict"], "safe")
         touch(chat, 0, b'{"type":"tool_use","input":{"command":"git -C ~/wt push"}}')
         self.assertEqual(self.one(live={sid(1): "/elsewhere"})["verdict"], "keep")
+
+    def test_more_ways_a_session_can_name_it(self):
+        path = self.tree()
+        chat = self.claude / f"projects/p/{sid(1)}.jsonl"
+        for command, verdict in (("git -C $HOME/wt push", "keep"), ("git -C ${HOME}/wt push", "keep"), ("cd ../wt && npm test", "ask"), ("cd ../wt2", "safe")):
+            touch(chat, 0, json.dumps(dict(type="tool_use", input=dict(command=command))).encode())
+            self.assertEqual(self.one(live={sid(1): "/elsewhere"})["verdict"], verdict, command)
+        chat.unlink()
+        touch(self.claude / f"projects/p/{sid(99)}.jsonl", 0, json.dumps(dict(type="tool_use", input=dict(command=f"cd {path} && npm test"))).encode())
+        self.assertEqual(self.one()["why"], ["this session used it earlier"])
 
     def test_a_repo_cannot_make_the_scan_run_its_programs(self):
         path, trap = self.tree(), self.tmp / "ran"
@@ -660,6 +841,59 @@ class Scratch(Sandbox):
         sh("git", "submodule", "deinit", "-q", "-f", "sub", cwd=clone)  # its commits now live only in .git/modules
         age(d, 9)
         self.assertIn("work that is nowhere else", "; ".join(self.find()[sid(1)]["why"]))
+
+    def test_one_this_session_or_the_sidebar_still_needs(self):
+        d = self.make(sid(1))
+        self.assertEqual(self.find()[sid(1)]["verdict"], "safe")
+        mine = touch(self.claude / f"projects/p/{sid(99)}.jsonl", 0, json.dumps(dict(type="tool_use", input=dict(command=f"cp {d}/scratchpad/out.png ."))).encode())
+        self.assertEqual(self.find()[sid(1)]["why"], ["this session used it earlier"])
+        mine.unlink()
+        touch(self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json",
+              data=json.dumps(dict(sessionId="local_1", cliSessionId=sid(1), title="Cart", isArchived=False)).encode())
+        self.assertIn("still in the app's sidebar", self.find()[sid(1)]["why"][0])
+
+    def test_git_leftovers_are_described_truthfully(self):
+        d = self.make(sid(1))
+        (d / "scratchpad/a/.git").mkdir(parents=True)
+        age(d, 9)
+        self.assertEqual(self.find()[sid(1)]["verdict"], "safe")  # an empty folder that only has the name
+        touch(d / "scratchpad/b/.git", data=b"gitdir: /gone/x")
+        age(d, 9)
+        self.assertIn("could not be read", self.find()[sid(1)]["why"][0])
+
+    def test_a_worktree_in_here_is_judged_by_itself(self):
+        origin, repo, d = self.tmp / "origin", self.home / "code/app", self.make(sid(1))
+        sh("git", "init", "-q", "-b", "main", origin)
+        sh("git", "commit", "-q", "--allow-empty", "-m", "one", cwd=origin)
+        sh("git", "clone", "-q", origin, repo)
+        sh("git", "worktree", "add", "-q", "--detach", d / "scratchpad/check", "origin/main", cwd=repo)
+        sh("git", "commit", "-q", "--allow-empty", "-m", "unrelated, and safe in the repo itself", cwd=repo)
+        age(d, 9)
+        self.assertEqual(self.find()[sid(1)]["verdict"], "safe")
+        sh("git", "commit", "-q", "--allow-empty", "-m", "only here", cwd=d / "scratchpad/check")
+        age(d, 9)
+        self.assertEqual(self.find()[sid(1)]["verdict"], "keep")
+
+    def test_a_remote_folder_that_is_gone_is_no_copy(self):
+        d, hub = self.make(sid(1)), self.tmp / "hub.git"
+        clone = d / "scratchpad/r"
+        sh("git", "init", "-q", "--bare", hub)
+        sh("git", "clone", "-q", hub, clone)
+        sh("git", "commit", "-q", "--allow-empty", "-m", "x", cwd=clone)
+        sh("git", "push", "-q", "origin", "HEAD", cwd=clone)
+        age(d, 9)
+        self.assertEqual(self.find()[sid(1)]["verdict"], "safe")
+        subprocess.run(["/bin/rm", "-rf", hub])
+        self.assertIn("a folder that is gone", self.find()[sid(1)]["why"][0])
+
+    def test_a_git_setting_in_the_environment_cannot_point_elsewhere(self):
+        d, other = self.make(sid(1)), self.tmp / "other"
+        sh("git", "init", "-q", other)
+        sh("git", "init", "-q", d / "scratchpad/r")
+        sh("git", "commit", "-q", "--allow-empty", "-m", "only", cwd=d / "scratchpad/r")
+        age(d, 9)
+        with mock.patch.dict(os.environ, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)):
+            self.assertEqual(self.find()[sid(1)]["verdict"], "keep")
 
     def test_a_folder_a_running_session_names_is_kept(self):
         self.make(sid(1))
@@ -866,8 +1100,77 @@ class Chats(Sandbox):
         touch(folder / "chats-2100-01-01.tgz", data=good[:200])  # and one without an index
         code, out = self.call("restore", sid(1))
         self.assertEqual((code, f.stat().st_size), (0, 9000), out)
-        self.assertIn("could not be read to the end", out)
+        self.assertEqual(out.count("is damaged"), 4)
         self.assertEqual([x.name for x in f.parent.glob(".*.part")], [])
+
+    def test_a_damaged_middle_is_noticed(self):
+        good = os.urandom(50000)
+        f = self.chat(1, data=good)
+        self.call("scan")
+        self.call("clean", "chats:safe")
+        old = next((self.home / "Archives/claude-chats").glob("*.tgz"))
+        raw, index = old.read_bytes(), next(old.parent.glob("*.index.txt")).read_bytes()
+        bad = touch(old.parent / "chats-2099-01-01.tgz", data=raw[:9000] + b"\0" * 5000 + raw[14000:])
+        touch(old.parent / "chats-2099-01-01.index.txt", data=index)
+        self.assertIn("is damaged", self.call("restore", sid(1))[1])
+        self.assertEqual(f.read_bytes(), good)  # from the older, whole one
+        f.unlink()
+        old.unlink()
+        self.assertTrue(bad.exists())
+        out = self.call("restore", sid(1))[1]
+        self.assertTrue("may be wrong" in out or "nothing restored" in out, out)
+
+    def test_stopped_while_packing_leaves_nothing(self):
+        self.chat(1)
+        self.call("scan")
+
+        def stopped(stream):
+            signal.raise_signal(signal.SIGTERM)
+            time.sleep(1)
+        before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)
+        try:
+            with mock.patch.object(sweep, "digest", stopped), self.assertRaises(SystemExit):
+                self.call("clean", "chats:safe")
+        finally:
+            signal.signal(signal.SIGTERM, before[0])
+            signal.signal(signal.SIGHUP, before[1])
+        self.assertEqual(os.listdir(self.home / "Archives/claude-chats"), [])
+
+    def test_one_unreadable_chat_does_not_hold_up_the_others(self):
+        a, b = self.chat(1), self.chat(2)
+        b.chmod(0)
+        try:
+            self.call("scan")
+            self.assertIn("1 of 1 done", self.call("clean", "chats:safe")[1])
+        finally:
+            b.chmod(0o644)
+        self.assertEqual((a.exists(), b.exists()), (False, True))
+
+    def test_a_title_with_line_breaks_can_be_searched(self):
+        f = self.chat(1)
+        self.record(1, "Fix\tlogin\npage now", True)
+        self.call("scan")
+        self.call("clean", *self.plan())
+        self.call("restore", "page", "login")
+        self.assertTrue(f.exists())
+
+    def test_a_chat_of_another_config_folder_says_so(self):
+        self.chat(1)
+        self.call("scan")
+        self.call("clean", "chats:safe")
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.home / ".claude-work")):
+            self.assertIn("CLAUDE_CONFIG_DIR", self.call("restore", sid(1))[1])
+
+    def test_an_unreadable_app_folder_holds_every_chat(self):
+        self.chat(1)
+        self.record(1, "Open one", False)
+        top = self.home / "Library/Application Support/Claude/claude-code-sessions"
+        for folder in (top, top / "a"):
+            folder.chmod(0)
+            try:
+                self.assertEqual(self.find()[sid(1)]["verdict"], "keep")
+            finally:
+                folder.chmod(0o755)
 
     def test_a_full_disk_leaves_no_half_archive(self):
         f = self.chat(1)
@@ -1135,6 +1438,90 @@ class Contract(Sandbox):
         self.assertEqual(g.holds(self.home / "app/shots"), [])
         self.assertEqual([v for _, v, _ in g.stale_keeps()], [f"{self.home}/gone"])
 
+    def test_keep_lines_people_write(self):
+        app = self.home / "my app"
+        app.mkdir()
+        for line in (f"path {str(app).replace(' ', chr(92) + ' ')}", f"path {app} - never touch", f"path {app}/", f"path {app}\u00a0", f"path {app} # mine"):
+            self.keep(line)
+            self.assertEqual(guard.Guard().off_limits(app), ["on the keep list"], line)
+        self.keep("port \u00b2")
+        self.assertFalse(guard.Guard().keeps_ok)
+
+    def test_the_keep_list_counts_under_every_config_folder(self):
+        self.keep(f"path {self.home}/app")
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.home / ".claude-work")):
+            self.assertEqual(guard.Guard().off_limits(self.home / "app"), ["on the keep list"])
+
+    def test_an_unreadable_keep_folder_stops_all_cleaning(self):
+        self.keep("path /x")
+        (self.claude / "sweep/keep").chmod(0)
+        try:
+            g = guard.Guard()
+        finally:
+            (self.claude / "sweep/keep").chmod(0o755)
+        self.assertFalse(g.keeps_ok)
+        self.assertIn("cannot be read", g.unchecked[0])
+
+    def test_adding_a_line_keeps_the_others_whatever_the_locale(self):
+        for name in ("caf\u00e9", "b"):
+            (self.home / name).mkdir()
+        self.call("keep", "path", self.home / "caf\u00e9")
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import sweep; sys.exit(sweep.main(['keep', 'path', sys.argv[2]]))"
+        subprocess.run([sys.executable, "-I", "-c", code, str(Path(sweep.__file__).parent), str(self.home / "b")], env={**os.environ, "LC_ALL": "en_US.ISO8859-1"}, capture_output=True)
+        g = guard.Guard()
+        self.assertEqual([g.off_limits(self.home / n) for n in ("caf\u00e9", "b")], [["on the keep list"]] * 2)
+
+    def test_a_full_disk_still_gives_a_report_and_finishes_the_job(self):
+        for n in (1, 2):
+            Scratch.make(self, sid(n))
+        full = mock.patch.object(guard, "write_private", side_effect=OSError(28, "No space left on device"))
+        with full:
+            code, out = self.call("scan")
+        self.assertEqual(code, 1)
+        self.assertIn("2 safe to clean", out)
+        self.assertIn("could not be saved", out)
+        self.call("scan")
+        with mock.patch.object(guard, "record", side_effect=OSError(28, "No space left on device")):
+            out = self.call("clean", "scratch:safe")[1]
+        self.assertIn("2 of 2 done", out)
+
+    def test_a_failed_write_leaves_no_scraps(self):
+        with mock.patch.object(os, "replace", side_effect=OSError(28, "full")), self.assertRaises(OSError):
+            guard.write_private(self.claude / "sweep/x.json", "1")
+        self.assertEqual(os.listdir(self.claude / "sweep"), [])
+
+    def test_two_sessions_can_log_at_once(self):
+        log = sweep.state("log.jsonl")
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import guard, pathlib\nfor i in range(50): guard.record(pathlib.Path(sys.argv[2]), dict(i=i))"
+        both = [subprocess.Popen([sys.executable, "-I", "-c", code, str(Path(guard.__file__).parent), str(log)]) for _ in range(2)]
+        self.own.update(p.pid for p in both)
+        self.assertEqual([p.wait() for p in both], [0, 0])
+        self.assertEqual(len(log.read_text().splitlines()), 100)
+
+    def test_odd_files_of_our_own_are_ignored(self):
+        for name, data in ((f"plans/{sid(99)}.json", b"[1]"), (f"plans/{sid(99)}.json", b'{"made": 9e9}'), ("hidden.json", b"5"), ("reminder.json", b"{}")):
+            with self.subTest(name):
+                f = touch(self.claude / "sweep" / name, data=data)
+                self.call("clean", "scratch:safe"), self.call("hide", "n1")
+                sweep.notes(self.guard(), [], {})
+                with mock.patch.object(sweep.subprocess, "Popen"):
+                    self.call("remind")
+                f.unlink()
+
+    def test_the_reminder_forgets_what_was_cleaned_and_what_is_old(self):
+        Scratch.make(self, sid(1))
+        self.call("scan")
+        items = list(self.plan().values())
+        remember = lambda days: sweep.write_private(sweep.state("reminder.json"), json.dumps(dict(made=time.time() - days * DAY, items=items)))  # noqa: E731
+        with mock.patch.object(sweep.subprocess, "Popen"):
+            remember(9)
+            self.assertEqual(self.call("remind")[1], "")
+            remember(0)
+            self.assertIn("1 leftovers", self.call("remind")[1])
+        self.call("clean", "scratch:safe")
+        with mock.patch.object(sweep.subprocess, "Popen"):
+            self.assertEqual(self.call("remind")[1], "")
+
     def test_a_folder_name_the_keep_list_cannot_hold_is_refused(self):
         for name in ("foo ", "a #b"):
             (self.home / name).mkdir()
@@ -1154,7 +1541,7 @@ class Contract(Sandbox):
             with mock.patch.dict(os.environ, CLAUDE_PLUGIN_OPTION_REMIND="off"):
                 self.assertEqual(self.call("--remind", "--opt-in"), (0, ""))
             spawn.assert_not_called()
-            touch(self.claude / "sweep/reminder.json", data=json.dumps(dict(made=0, items=[dict(verdict="safe", bytes=5e9)])).encode())
+            touch(self.claude / "sweep/reminder.json", data=json.dumps(dict(made=time.time(), items=[dict(verdict="safe", bytes=5e9)])).encode())
             with mock.patch.dict(os.environ, CLAUDE_PLUGIN_OPTION_REMIND="YeS"):
                 code, out = self.call("--remind", "--opt-in")
             spawn.assert_called_once()
@@ -1174,6 +1561,12 @@ class WorthKnowing(Sandbox):
         sh("git", "commit", "-qm", "x", cwd=repo)
         touch(repo / "b")
         self.assertIn("1 uncommitted files, no remote at all", self.texts([str(repo)]))
+
+    def test_a_repo_that_cannot_be_checked_is_named(self):
+        repo = self.home / "code/app"
+        sh("git", "init", "-q", repo)
+        sh("git", "config", "filter.lfs.clean", "git-lfs clean -- %f", cwd=repo)
+        self.assertIn("was not checked for uncommitted work", self.texts([repo]))
 
     def test_a_dev_server_open_to_the_network(self):
         t = ps((900, 1, 1, VITE))
@@ -1195,6 +1588,8 @@ class WorthKnowing(Sandbox):
         touch(self.claude / f"projects/p/{sid(1)}.jsonl", data=b'{"cwd":"/Users/me/Movies/Gone"}')
         with mock.patch.object(sweep, "sockets", lambda state: ([], True)):
             key = sweep.notes(self.guard(), [], {})[0]["id"]
+            self.call("scan")
+        self.assertEqual(self.call("hide", "nonsense")[0], 2)
         self.call("hide", key)
         self.assertEqual(self.texts(), "")
 
