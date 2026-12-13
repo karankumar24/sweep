@@ -50,7 +50,7 @@ Needs macOS and Python 3.9 or newer, which comes with Apple's command line tools
 DIR=$(mktemp -d)
 git clone --depth 1 https://github.com/karankumar24/sweep.git "$DIR"
 mkdir -p ~/.claude/skills/sweep
-cp -R "$DIR/skills/sweep/" ~/.claude/skills/sweep/
+cp -R "$DIR/skills/sweep/." ~/.claude/skills/sweep/
 rm -rf "$DIR"
 ```
 

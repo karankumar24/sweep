@@ -26,13 +26,13 @@ Nothing to clean: say so in a line, add anything worth knowing, stop.
 
 Otherwise ask one AskUserQuestion, multi-select, one option per group (or per item when there are few), biggest first. Each option says what it is, its size and what happens to it, in the user's words, without ids. Recommend what is safe. For "ask" items give the reason from the scan and don't recommend them. Before offering this session's own files, check that nothing you still need is in there, and copy results worth keeping into the project.
 
-Where things go: files to the Trash; worktrees are removed and their branches stay; old chats into one verified archive in `~/Archives/claude-chats`, then the originals to the Trash. For old chats in the app's Archived list, say that they would open without their history until restored.
+Where things go: files to the Trash; worktrees are removed and their branches stay, but files git ignores in them are gone for good, so name those; old chats into one verified archive in `~/Archives/claude-chats`, then the originals to the Trash. For old chats in the app's Archived list, say that they would open without their history until restored.
 
 If the user already said "only what isn't needed", offer only the safe ones and mention the rest in a line. If they say it while picking, pass only the safe ids from their pick and say what you held back.
 
 ## 3. Clean
 
-`S clean ID ID ...` with exactly what was picked. `scratch:safe` stands for every safe item the scan showed in that group. It proves each one again first, so an item can come back NOT DONE. Report that; don't work around it. To try again, scan again and ask again.
+`S clean ID ID ...` with exactly what was picked and a 10-minute timeout. `scratch:safe` stands for every safe item the scan printed in that group. It proves each one again first, so an item can come back NOT DONE. Report that; don't work around it. To try again, scan again and ask again.
 
 `--no-archive` sends old chats straight to the Trash. Only when the user asked for that.
 
@@ -45,5 +45,5 @@ In the Claude desktop app (tools named `mcp__ccd_*`), read [references/desktop-a
 ## Afterwards
 
 - "Where did X go?": `~/.claude/sweep/log.jsonl` has what was cleaned, when and why.
-- "Bring that chat back": `S restore <words from its title, project or id>`.
+- "Bring that chat back": `S restore <words from its title, project or id>`. If several match, it lists them.
 - Files Claude left inside projects (screenshots, reports, old builds) and unused code are the declutter skill's job: `/declutter claude`.

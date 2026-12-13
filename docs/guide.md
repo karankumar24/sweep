@@ -6,8 +6,8 @@ The [README](../README.md) covers what sweep is for and how to install it. This 
 
 | What | Called safe when | What happens to it |
 |---|---|---|
-| **Programs:** dev servers, test browsers, `python -m http.server`, background Blender renders, `caffeinate`, Codex helpers | its parent is gone, the Claude session that started it has ended, nothing is connected to it, no session works in its folder, and it is over a day old | stopped |
-| **Worktrees** | everything is committed and pushed, the main branch already has it all (squash merges count), nothing works in it, git has not locked it, and it holds no ignored files such as `.env` | `git worktree remove`, never with `--force`; the branch stays |
+| **Programs:** dev servers, test browsers, `python -m http.server`, background Blender renders, `caffeinate`, Codex helpers | its parent is gone, the Claude session that started it has ended, nothing is connected to it, no session works in its folder, it is over a day old, and it is not busy | stopped |
+| **Worktrees** | everything is committed and pushed, the main branch already has it all (squash merges count), nothing works in it, git has not locked it, no running session talks about it, and it holds no ignored files such as `.env` | `git worktree remove`, never with `--force`; the branch stays. Ignored files in it are deleted for good, so they always make it an "ask" |
 | **Session scratch** in `/private/tmp/claude-<you>` | its session has ended, no running or recent chat names it, it holds no unpushed git work, and nothing changed for 3 days | Trash |
 | **Old chats** from Claude Code and Codex | untouched for a week, and the desktop app does not list them | packed into one archive in `~/Archives/claude-chats`, every file compared with its original, then the originals go to the Trash |
 
