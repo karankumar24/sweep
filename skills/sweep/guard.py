@@ -15,14 +15,17 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 
 DAY = 86400
 PLAN_HOURS = 2  # a picked id is only good while the owner can still remember what they saw
 TRASH = "/usr/bin/trash"  # ships with macOS 15 and later
-# A running Claude Code, matched on the executable, never on arguments: ".../MacOS/claude ..." or "claude ...".
-CLAUDE_EXE = re.compile(r"^(?:/(?:[^ ]| (?!-))*?/MacOS/claude(?=\s|$)|(?:\S*/)?claude(?=\s|$))")
+# A running Claude Code, matched on the program, never on arguments: ".../MacOS/claude ...", "claude ...", ".../claude/versions/2.1.0 ...",
+# "node .../claude-code/cli.js ...".
+CLAUDE_EXE = re.compile(r"^(?:/(?:[^ ]| (?!-))*?/MacOS/claude(?=\s|$)|(?:\S*/)?claude(?:\.exe)?(?=\s|$)|/(?:[^ ]| (?!-))*?/claude/versions/[^ /]+(?=\s|$)"
+                        r"|(?:\S*/)?(?:node|bun)(?:\s+-\S+)*\s+\S*/claude-code/\S*cli\.\w+)")
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -37,17 +40,20 @@ def claude_dir():
 
 def run(*args, env=None, timeout=60):
     """(stdout, ok). ok is False when the command could not run or failed, so callers can tell "nothing" from "unknown"."""
+    # Numbers and dates in one fixed form, names in UTF-8: without it lsof prints "é" as "\\xc3\\xa9" and no path matches.
+    fixed = dict(LC_TIME="C", LC_NUMERIC="C", LC_CTYPE="UTF-8" if sys.platform == "darwin" else "C.UTF-8")
     try:
-        r = subprocess.run([str(a) for a in args], text=True, errors="replace", capture_output=True, timeout=timeout,
-                           env={**{k: v for k, v in os.environ.items() if k != "LC_ALL"}, "LC_TIME": "C", "LC_NUMERIC": "C", **(env or {})})
+        r = subprocess.run([str(a) for a in args], text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout,
+                           env={**{k: v for k, v in os.environ.items() if k != "LC_ALL"}, **fixed, **(env or {})})
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return "", False
     return r.stdout, r.returncode == 0
 
 
 def git(repo, *args, env=None):
-    """git that takes no optional locks, so it never gets in the way of a session committing in the same repo."""
-    out, ok = run("git", "--no-optional-locks", "-C", repo, *args, env=env)
+    """git that takes no optional locks, so it never gets in the way of a session committing in the same repo, and that runs no
+    program a repo's own config asks for."""
+    out, ok = run("git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", repo, *args, env=env)
     return out.strip("\n"), ok
 
 
@@ -81,6 +87,28 @@ def tree(path):
     return total, newest, blocked
 
 
+def fingerprint(paths):
+    """Changes when any file under paths is added, removed or written. What the owner saw is what may go, nothing else."""
+    h = hashlib.sha256()
+    for p in sorted(map(str, paths)):
+        entries = [p]
+        for d, dirs, files in os.walk(p):
+            dirs.sort()
+            entries += [os.path.join(d, n) for n in sorted((*dirs, *files))]
+        for e in entries:
+            try:
+                st = os.lstat(e)
+                h.update(f"{e}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8", "replace"))
+            except OSError:
+                h.update(f"{e}|gone\n".encode("utf-8", "replace"))
+    return h.hexdigest()[:16]
+
+
+def plain(text):
+    """Text that can always be printed and saved, whatever a chat title holds."""
+    return str(text).encode("utf-8", "replace").decode("utf-8")
+
+
 def find(path, names):
     """Paths under path whose last part is in names. Does not descend into a match."""
     out = []
@@ -107,11 +135,20 @@ def inside_text(s, folder):
     return s == folder or s.startswith(folder + os.sep)
 
 
-def ago(seconds):
+def ago(span):
     for unit, scale in (("days", DAY), ("hours", 3600)):
-        if seconds >= 2 * scale:
-            return f"{seconds / scale:.0f} {unit}"
-    return f"{max(seconds, 0) / 60:.0f} minutes"
+        if span >= 2 * scale:
+            return f"{span / scale:.0f} {unit}"
+    return f"{max(span, 0) / 60:.0f} minutes"
+
+
+def seconds(etime):
+    """ps etime, [[dd-]hh:]mm:ss, in seconds."""
+    days, dash, rest = etime.rpartition("-")
+    total = 0
+    for part in rest.split(":"):
+        total = total * 60 + int(part or 0)
+    return total + (int(days) * DAY if dash else 0)
 
 
 class Guard:
@@ -121,41 +158,50 @@ class Guard:
         self.self_id = self_id if self_id is not None else os.environ.get("CLAUDE_CODE_SESSION_ID", "")
         self.now = time.time()
         self.unchecked = []  # what could not be looked at, in words, for the report
-        self.cwds, self.cwds_ok = self._cwds()
+        self.cwds, self.opened, self.cwds_ok = self._open()
         if not self.cwds_ok:
-            self.unchecked.append("which folders running programs are working in (lsof failed)")
-        self.live, self.unrecorded = self._live()
-        self.keeps = self._keeps()
+            self.unchecked.append("which folders and files running programs are using (lsof failed)")
+        self.live, self.unrecorded, self.commands = self._live()
+        self.keeps, self.keeps_ok = self._keeps()
 
     # What is running
 
-    def _cwds(self):
-        """{pid: working folder} of this user's processes."""
+    def _open(self):
+        """({pid: working folder}, [(pid, open file)]) of this user's programs, and whether we could look."""
+        cwds, opened = {}, []
         if sys.platform.startswith("linux"):
-            found = {}
             for p in Path("/proc").glob("[0-9]*"):
                 try:
-                    found[int(p.name)] = os.readlink(p / "cwd")
+                    cwds[int(p.name)] = os.readlink(p / "cwd")
+                    opened += [(int(p.name), os.readlink(f)) for f in (p / "fd").iterdir()]
                 except OSError:
-                    continue  # someone else's process
-            return found, os.getpid() in found
-        out, _ = run("lsof", "-a", "-d", "cwd", "-Fpn", "-u", str(os.getuid()))
-        found, pid = {}, None
-        for line in out.splitlines():
-            if line[:1] == "p" and line[1:].isdigit():
-                pid = int(line[1:])
-            elif line[:1] == "n" and pid is not None:
-                found[pid] = line[1:]
-        return found, os.getpid() in found  # lsof exits 1 for many harmless reasons; seeing ourselves is the real test
+                    continue  # someone else's program
+        else:
+            out, _ = run("lsof", "-n", "-P", "-w", "-Fpfn", "-u", str(os.getuid()))
+            pid = kind = None
+            for line in out.splitlines():
+                if line[:1] == "p" and line[1:].isdigit():
+                    pid = int(line[1:])
+                elif line[:1] == "f":
+                    kind = line[1:]
+                elif line[:2] == "n/" and pid is not None:
+                    if kind == "cwd":
+                        cwds[pid] = line[1:]
+                    else:
+                        opened.append((pid, line[1:]))
+        return cwds, [x for x in opened if x[0] != os.getpid()], os.getpid() in cwds  # seeing ourselves is the real test
 
     def _live(self):
-        """Live sessions as {session id: folder}, and folders of running Claudes that left no session record."""
-        out, ok = run("ps", "-axwwo", "pid=,command=")
-        claudes = {}
+        """Live sessions as {session id: folder}, folders of running Claudes that left no session record, and [(pid, command)] of
+        every program except this one and what started it."""
+        out, ok = run("ps", "-axwwo", "pid=,ppid=,etime=,command=")
+        claudes, started, parents, commands = set(), {}, {}, {}
         for line in out.splitlines():
-            pid, _, command = line.strip().partition(" ")
-            if pid.isdigit() and CLAUDE_EXE.match(command.strip()):
-                claudes[int(pid)] = command
+            pid, ppid, etime, command = (line.split(None, 3) + ["", "", ""])[:4]
+            if pid.isdigit() and ppid.isdigit():
+                started[int(pid)], parents[int(pid)], commands[int(pid)] = self.now - seconds(etime), int(ppid), command
+                if CLAUDE_EXE.match(command):
+                    claudes.add(int(pid))
         if not ok:
             self.unchecked.append("which Claude sessions are running (ps failed)")
         live, recorded = {}, set()
@@ -163,36 +209,46 @@ class Guard:
             try:
                 d = json.loads(f.read_text())
                 pid, sid = int(d["pid"]), d["sessionId"]
+                # The program's name alone cannot say a session is dead: Claude Code runs under several. A program that started after
+                # the record was made can: the pid was reused.
+                made = d["startedAt"] / 1000 if isinstance(d.get("startedAt"), (int, float)) else f.stat().st_mtime
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            if pid in claudes or not ok:  # a record whose pid now belongs to another program is a dead session
+            if not ok or pid in claudes or (pid in started and started[pid] <= made + 60):
                 live[sid] = d.get("cwd") or ""
                 recorded.add(pid)
         if self.self_id:
             live.setdefault(self.self_id, os.getcwd())
-        return live, [self.cwds.get(p, "") for p in claudes if p not in recorded]
+        mine, pid = {os.getpid()}, os.getppid()
+        while pid > 1 and pid not in mine:
+            mine.add(pid)
+            pid = parents.get(pid, 1)
+        return live, [self.cwds.get(p, "") for p in claudes if p not in recorded], [(p, c) for p, c in commands.items() if p not in mine]
 
     # What is off limits
 
     def _keeps(self):
-        """Lines of ~/.claude/sweep/keep/*.txt: "path /abs", "nomove /abs", "port 5266", "pid 1234". # starts a comment."""
-        out = []
+        """(lines of ~/.claude/sweep/keep/*.txt, whether all of them were understood): "path /abs", "nomove /abs", "port 5266",
+        "pid 1234". A # at the start or after a space begins a comment."""
+        out, fine = [], True
         for f in sorted((claude_dir() / "sweep/keep").glob("*.txt")):
             try:
-                lines = f.read_text().splitlines()
+                lines = f.read_text(encoding="utf-8").splitlines()
             except (OSError, UnicodeDecodeError):
-                self.unchecked.append(f"the keep list {short(f)} (unreadable)")
+                self.unchecked.append(f"the keep list {short(f)} (unreadable), so nothing can be cleaned until it is fixed")
+                fine = False
                 continue
             for line in lines:
-                kind, _, value = line.split("#", 1)[0].strip().partition(" ")
+                kind, _, value = re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip().partition(" ")
                 value = value.strip()
-                if kind in ("path", "nomove") and value:
+                if kind in ("path", "nomove") and value.startswith(("/", "~")):
                     out.append((kind, os.path.realpath(os.path.expanduser(value)), f.name))
                 elif kind in ("port", "pid") and value.isdigit():
                     out.append((kind, int(value), f.name))
                 elif kind:
-                    self.unchecked.append(f"a line in {f.name} that sweep does not understand: {line.strip()[:60]}")
-        return out
+                    self.unchecked.append(f"a line in {f.name} that makes no sense, so nothing can be cleaned until it is fixed: {line.strip()[:60]}")
+                    fine = False
+        return out, fine
 
     def kept(self, kind):
         return [value for k, value, _ in self.keeps if k == kind]
@@ -201,23 +257,36 @@ class Guard:
         """Keep lines about paths that are gone. A missing "nomove" folder means a project has moved."""
         return [(kind, value, name) for kind, value, name in self.keeps if kind in ("path", "nomove") and not os.path.lexists(value)]
 
-    def holds(self, path):
-        """Hard reasons to leave path alone."""
+    def off_limits(self, path):
+        """Hard reasons the owner gave."""
         why = []
+        if not self.keeps_ok:
+            why.append("the keep list could not be read")
         if any(inside(path, k) or inside(k, path) for k in self.kept("path")):
             why.append("on the keep list")
-        if any(inside(k, path) for k in self.kept("nomove")):
-            why.append("a project folder that must stay where it is")
         if marked(path):
             why.append("marked with .sweep-keep")
+        return why
+
+    def in_use(self, path):
+        """Hard reasons from what is running: a program works in it, has a file in it open, or was started with its path."""
         if not self.cwds_ok:
-            why.append("could not check whether a program is working in it")
-        pid = next((p for p, c in self.cwds.items() if inside(c, path)), None)
-        if pid:
-            why.append(f"a running program (pid {pid}) is working in it")
-        if any(c and inside(c, path) for c in (*self.live.values(), *self.unrecorded)):
-            why.append("a running session is working in it")
+            return ["could not check whether a program is using it"]
         real = os.path.realpath(path)
+        spellings = {str(path), real, real.replace("/private/tmp/", "/tmp/", 1)}
+        pid = (next((p for p, c in self.cwds.items() if inside(c, real)), None)
+               or next((p for p, f in self.opened if inside_text(same_name(f), same_name(real))), None)
+               or next((p for p, c in self.commands if any(x in c for x in spellings)), None))
+        why = [f"a running program (pid {pid}) is using it"] if pid else []
+        if any(c and inside(c, real) for c in (*self.live.values(), *self.unrecorded)):
+            why.append("a running session is working in it")
+        return why
+
+    def holds(self, path):
+        """Every hard reason to leave path alone."""
+        why, real = [*self.off_limits(path), *self.in_use(path)], os.path.realpath(path)
+        if any(inside(k, path) for k in self.kept("nomove")):
+            why.append("a project folder that must stay where it is")
         if inside(home(), real) or inside(os.getcwd(), real) or real == os.sep:
             why.append("holds your home folder or this session's folder")
         return why
@@ -252,14 +321,25 @@ class Guard:
                     found[k][0 if live else 1] = True
         return found
 
+    def used_here(self, text):
+        """Whether this session itself ran something that names text. Only its calls count: its results include the scan's output."""
+        for f in (claude_dir() / "projects").glob(f"*/{self.self_id}.jsonl") if self.self_id else ():
+            try:
+                with open(f, "rb") as lines:
+                    if any(b'"tool_use"' in line and text.encode() in line for line in lines):
+                        return True
+            except OSError:
+                return True
+        return False
+
     def named_in_memory(self, text):
-        """The first Claude memory file that names text."""
+        """The first Claude memory file that names text, or that cannot be read."""
         for f in claude_dir().glob("projects/*/memory/*.md"):
             try:
-                if text in f.read_text(errors="replace"):
+                if text.casefold() in f.read_text(errors="replace").casefold():
                     return f
             except OSError:
-                continue
+                return f
         return None
 
 
@@ -294,9 +374,8 @@ def write_private(path, text):
     """Write a file only this user can read, all at once."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")  # two sessions may write at once; mkstemp makes it private
+    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
         f.write(text)
     os.replace(tmp, path)
 
@@ -305,8 +384,8 @@ def write_private(path, text):
 
 def item(group, identity, verdict, title, why, **more):
     """One thing that could be cleaned. The id comes from what it is, so a later scan cannot give it to something else."""
-    key = hashlib.sha256(f"{group}|{identity}".encode()).hexdigest()[:7]
-    return dict(id=group[0] + key, group=group, verdict=verdict, title=title, why=list(why), bytes=more.pop("bytes", 0), **more)
+    key = hashlib.sha256(f"{group}|{identity}".encode("utf-8", "replace")).hexdigest()[:7]
+    return dict(id=group[0] + key, group=group, verdict=verdict, title=plain(title), why=[plain(w) for w in why], bytes=more.pop("bytes", 0), **more)
 
 
 def judge(hard, soft, proof):
@@ -321,6 +400,19 @@ def read_json(path, default):
         return default
 
 
+def plan_file(folder):
+    """Each session has its own plan, so one session's scan can never change what another session's "all the safe ones" means."""
+    who = re.sub(r"[^\w-]", "", os.environ.get("CLAUDE_CODE_SESSION_ID", "")) or "terminal"
+    return Path(folder) / "plans" / f"{who}.json"
+
+
+def save_plan(path, plan):
+    for old in path.parent.glob("*.json"):
+        if time.time() - old.stat().st_mtime > DAY:
+            old.unlink()  # our own file, useless after PLAN_HOURS
+    write_private(path, json.dumps({**plan, "made": time.time()}))
+
+
 def load_plan(path):
     """The last scan, if the owner can still remember what it showed."""
     plan = read_json(path, None)
@@ -328,13 +420,13 @@ def load_plan(path):
 
 
 def pick(plan, ids):
-    """({id: item} for what the owner picked, the first id nobody showed them). GROUP:safe means the safe ones they were shown,
-    not whatever is safe by now."""
+    """({id: item} for what the owner picked, the first id nobody showed them). GROUP:safe means the safe ones that were printed,
+    not whatever is safe by now or was cut from the list."""
     known, picked = {i["id"]: i for i in plan["items"]}, {}
     for token in ids:
         group, _, verdict = token.partition(":")
         if verdict == "safe" and any(i["group"] == group for i in known.values()):
-            picked.update({k: i for k, i in known.items() if i["group"] == group and i["verdict"] == "safe"})
+            picked.update({k: i for k, i in known.items() if i["group"] == group and i["verdict"] == "safe" and k in plan["shown"]})
         elif token in known:
             picked[token] = known[token]
         else:
@@ -342,20 +434,24 @@ def pick(plan, ids):
     return picked, None
 
 
-def objection(was, now):
+def objection(was, now, unchecked=()):
     """Why a picked item must be left alone after all, or ''. was is what the owner saw, now is a fresh look."""
+    if was["verdict"] == "keep":
+        return "refused: " + "; ".join(was["why"])
     if not now:
-        return "already gone, or changed since the scan"
+        return "could not be checked again: " + "; ".join(unchecked) if unchecked else "already gone, or no longer the same thing"
     if now["verdict"] == "keep":
         return "refused: " + "; ".join(now["why"])
+    if now.get("mark") != was.get("mark"):
+        return "left alone, something in it changed since the scan"
     if now["verdict"] == "ask" and set(reason_kinds(now)) - set(reason_kinds(was)):
         return "left alone, something new since the scan: " + "; ".join(now["why"])
     return ""
 
 
 def reason_kinds(it):
-    """Reasons without their numbers, so "changed 3 hours ago" turning into 4 does not look like news."""
-    return [re.sub(r"[\d.]+", "#", w) for w in it["why"]] if it["verdict"] == "ask" else []
+    """Reasons without their numbers, so "47 hours ago" turning into "2 days ago" does not look like news."""
+    return [re.sub(r"[\d.]+(?: (?:minutes|hours|days))?", "#", w) for w in it["why"]] if it["verdict"] == "ask" else []
 
 
 def record(path, entry):

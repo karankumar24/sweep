@@ -37,8 +37,8 @@ python3 -I ~/.claude/skills/sweep/sweep.py keep path ~/code/demo
 That adds a line to `~/.claude/sweep/keep/never-touch.txt`. Any `.txt` file in that folder works, one item per line:
 
 ```text
-path ~/code/demo      nothing in it is touched
-nomove ~/code/shop    the folder stays where it is, but leftovers inside it can go
+path ~/code/demo      # nothing in it is touched
+nomove ~/code/shop    # the folder stays where it is, but leftovers inside it can go
 port 5266
 pid 1234
 ```

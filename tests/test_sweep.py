@@ -83,7 +83,13 @@ class Sandbox(unittest.TestCase):
                 raise AssertionError(f"a test tried to signal pid {pid}, which it did not start")
             kill(pid, sig)
         self.real_kill = kill
-        for p in (mock.patch.object(sweep, "processes_now", only_own), mock.patch.object(sweep.os, "kill", guarded_kill)):
+        look_live = guard.Guard._live
+
+        def own_live(g):  # running Claudes of the real machine have no record in this fake home; leave them out
+            live, _, commands = look_live(g)
+            return live, [], [(p, c) for p, c in commands if p in self.own]
+        for p in (mock.patch.object(sweep, "processes_now", only_own), mock.patch.object(sweep.os, "kill", guarded_kill),
+                  mock.patch.object(guard.Guard, "_live", own_live)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -101,7 +107,7 @@ class Sandbox(unittest.TestCase):
         """A Guard that sees exactly these sessions and working folders."""
         g = guard.Guard()
         g.live = {sid(99): str(self.home), **(live or {})}
-        g.cwds, g.cwds_ok, g.unrecorded = cwds or {}, ok, list(unrecorded)
+        g.cwds, g.opened, g.cwds_ok, g.unrecorded, g.commands = cwds or {}, [], ok, list(unrecorded), []
         return g
 
     def call(self, *argv):
@@ -111,7 +117,7 @@ class Sandbox(unittest.TestCase):
         return code, out.getvalue() + err.getvalue()
 
     def plan(self):
-        return {i["id"]: i for i in json.loads((self.claude / "sweep/plan.json").read_text())["items"]}
+        return {i["id"]: i for i in json.loads((self.claude / f"sweep/plans/{sid(99)}.json").read_text())["items"]}
 
     def keep(self, *lines):
         touch(self.claude / "sweep/keep/me.txt", data="\n".join(map(str, lines)).encode())
@@ -137,44 +143,75 @@ class Processes(Sandbox):
 
     def test_only_full_proof_is_safe(self):
         t = ps((900, 1, 72, VITE))
-        self.assertEqual(self.verdict(t, {900: 555})[0], "safe")
+        self.assertEqual(self.verdict(t, {900: (555, "")})[0], "safe")
         cases = dict(
             no_record_of_owner=dict(owners={}),
-            something_connected=dict(owners={900: 555}, listen=([(900, "127.0.0.1:5173")], True), talk=([(777, "127.0.0.1:60000->127.0.0.1:5173")], True)),
-            sockets_unknown=dict(owners={900: 555}, listen=([], False)),
-            folders_unknown=dict(owners={900: 555}, g=self.guard(ok=False)),
-            in_a_live_session_folder=dict(owners={900: 555}, g=self.guard(live={sid(1): "/work/app"}, cwds={900: "/work/app/src"})),
-            in_the_folder_of_a_claude_without_a_record=dict(owners={900: 555}, g=self.guard(cwds={900: "/work/app"}, unrecorded=["/work/app"])),
+            something_connected=dict(owners={900: (555, "")}, listen=([(900, "127.0.0.1:5173")], True), talk=([(777, "127.0.0.1:60000->127.0.0.1:5173")], True)),
+            sockets_unknown=dict(owners={900: (555, "")}, listen=([], False)),
+            folders_unknown=dict(owners={900: (555, "")}, g=self.guard(ok=False)),
+            in_a_live_session_folder=dict(owners={900: (555, "")}, g=self.guard(live={sid(1): "/work/app"}, cwds={900: "/work/app/src"})),
+            in_the_folder_of_a_claude_without_a_record=dict(owners={900: (555, "")}, g=self.guard(cwds={900: "/work/app"}, unrecorded=["/work/app"])),
         )
         for name, kw in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.verdict(t, **kw)[0], "ask")
-        self.assertEqual(self.verdict(ps((900, 1, 3, VITE)), {900: 555})[0], "ask")  # young
+        self.assertEqual(self.verdict(ps((900, 1, 3, VITE)), {900: (555, "")})[0], "ask")  # young
 
     def test_the_session_that_started_it_is_still_running(self):
         t = ps((555, 1, 90, CLAUDE), (900, 1, 72, VITE))
-        self.assertEqual(self.verdict(t, {900: 555}), ("keep", "a running session started it"))
+        self.assertEqual(self.verdict(t, {900: (555, "")}), ("keep", "a running session started it"))
+
+    def test_a_session_resumed_under_a_new_pid_still_owns_its_server(self):
+        self.assertEqual(self.verdict(ps((900, 1, 72, VITE)), {900: (555, sid(1))}, g=self.guard(live={sid(1): "/x"}))[0], "keep")
+
+    def test_a_job_that_only_mentions_a_tool_is_not_a_dev_server(self):
+        for job in ("python3 eval.py --model gpt-4-turbo", "python3 train.py --model sdxl-turbo", "python3 scrape.py --engine playwright",
+                    "node job.js --reporter vitest", "node /Users/me/next/app.js", "vim next", "python3 serve.py"):
+            self.assertFalse(sweep.known_kind(job), job)
+
+    def test_a_program_hard_at_work_is_asked_about(self):
+        t = ps((900, 1, 30, "/Applications/Blender.app/Contents/MacOS/Blender -b film.blend -a"))
+        t[900]["cpu"] = 780.0
+        verdict, why = self.verdict(t, {900: (555, "")})
+        self.assertEqual(verdict, "ask")
+        self.assertIn("780% CPU", why)
+
+    def test_a_tree_with_a_claude_inside_is_kept(self):
+        t = ps((900, 1, 72, "tmux new -d"), (901, 900, 72, "claude --resume abc"))
+        self.assertEqual(self.verdict(t, {900: (555, "")}), ("keep", "a Claude is running inside it"))
+
+    def test_another_device_connected_to_it_counts(self):
+        t, listen = ps((900, 1, 72, VITE)), ([(900, "*:5173")], True)
+        there = self.verdict(t, {900: (555, "")}, listen=listen, talk=([(900, "192.168.1.2:5173->192.168.1.9:52000")], True))
+        self.assertEqual(there[0], "ask")
+        self.assertIn("another device or user", there[1])
+        inner = [(900, "127.0.0.1:5173->127.0.0.1:60001"), (900, "127.0.0.1:60001->127.0.0.1:5173")]
+        self.assertEqual(self.verdict(t, {900: (555, "")}, listen=listen, talk=(inner, True))[0], "safe")  # it talks to itself
+
+    def test_a_failed_check_cannot_slip_past_the_keep_list(self):
+        self.keep("port 5173")
+        self.assertEqual(self.verdict(ps((900, 1, 72, VITE)), {900: (555, "")}, listen=([], False), g=self.guard())[0], "keep")
 
     def test_a_reused_session_pid_is_not_a_session(self):
         t = ps((555, 1, 90, "/usr/bin/python3 claude-notes.py"), (900, 1, 72, VITE))
-        self.assertEqual(self.verdict(t, {900: 555})[0], "safe")
+        self.assertEqual(self.verdict(t, {900: (555, "")})[0], "safe")
 
     def test_a_child_in_a_live_folder_protects_the_tree(self):
         t = ps((900, 1, 72, "npm run dev"), (901, 900, 72, VITE))
-        self.assertEqual(self.verdict(t, {900: 555}, g=self.guard(live={sid(1): "/work/app"}, cwds={900: "/", 901: "/work/app"}))[0], "ask")
+        self.assertEqual(self.verdict(t, {900: (555, "")}, g=self.guard(live={sid(1): "/work/app"}, cwds={900: "/", 901: "/work/app"}))[0], "ask")
 
     def test_keep_list_covers_pids_ports_and_folders(self):
         t = ps((900, 1, 72, "npm run dev"), (901, 900, 72, VITE))
         for line in ("pid 901", "port 5173", f"path {self.tmp}/app"):
             with self.subTest(line):
                 self.keep(line)
-                got = self.verdict(t, {900: 555}, listen=([(901, "*:5173")], True), g=self.guard(cwds={901: f"{self.tmp}/app/web"}))
+                got = self.verdict(t, {900: (555, "")}, listen=([(901, "*:5173")], True), g=self.guard(cwds={901: f"{self.tmp}/app/web"}))
                 self.assertEqual(got[0], "keep")
 
     def test_unknown_kinds_are_asked_about_and_system_ones_not_shown(self):
         t = ps((900, 1, 72, "/opt/x/new-tool --serve"), (901, 1, 72, "/opt/homebrew/bin/redis-server *:6379"),
                (902, 1, 72, "/usr/sbin/someservice"), (903, 1, 72, "/opt/x/quiet-tool"))
-        got = self.find(t, {900: 555}, listen=([(901, "*:6379"), (902, "*:7000")], True))
+        got = self.find(t, {900: (555, "")}, listen=([(901, "*:6379"), (902, "*:7000")], True))
         self.assertEqual({p: i["verdict"] for p, i in got.items()}, {900: "ask", 901: "ask"})
 
     def test_servers_under_a_live_parent_are_listed_once_and_never_safe(self):
@@ -192,7 +229,8 @@ class Processes(Sandbox):
             self.assertFalse(sweep.is_claude(no), no)
 
     def test_kinds(self):
-        for yes in (VITE, "next-server (v16.3.0)", "npm exec vite --host", "python -m http.server 8000",
+        for yes in (VITE, "next-server (v16.3.0)", "npm exec vite --host", "npm run dev", "node /x/node_modules/vite/bin/vite.js", "npx playwright test",
+                    "node /x/node_modules/@playwright/test/cli.js test-server", "python -m http.server 8000",
                     "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python -m http.server",
                     "node /x/app-server-broker.mjs serve",
                     "/Applications/Blender.app/Contents/MacOS/Blender -b a.blend", "caffeinate -dims",
@@ -212,18 +250,21 @@ class Processes(Sandbox):
 
 class RealProcesses(Sandbox):
     def orphan(self, *, starter=999999, ignore_term=False, cwd="/"):
-        """A real process with no parent, started as if by a Claude session."""
-        code = ("import os,signal,sys,time\nif os.fork(): os._exit(0)\nos.setsid()\n" +
-                ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "") +
-                "print(os.getpid(), flush=True)\nos.close(1)\ntime.sleep(60)")
-        p = subprocess.Popen([sys.executable, "-I", "-c", code, "-m", "playwright"], stdout=subprocess.PIPE, text=True, cwd=cwd,
-                             env={**os.environ, "CLAUDE_PID": str(starter)})
+        """A real program with no parent, started as if by a Claude session: a web server, or one that ignores SIGTERM."""
+        after = ("import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); os.close(1); time.sleep(60)" if ignore_term else
+                 "os.dup2(os.open(os.devnull, os.O_WRONLY), 1); os.dup2(1, 2); os.execv(sys.executable, [sys.executable, '-m', 'http.server', '0', '--bind', '127.0.0.1'])")
+        code = "import os,sys\nif os.fork(): os._exit(0)\nos.setsid()\nprint(os.getpid(), flush=True)\n" + after
+        p = subprocess.Popen([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, text=True, cwd=cwd, env={**os.environ, "CLAUDE_PID": str(starter),
+                             "CLAUDE_CODE_SESSION_ID": sid(50)})
         pid = int(p.stdout.readline())
+        self.own.add(pid)
+        if ignore_term:
+            p.stdout.readline()
         p.stdout.close()
         p.wait()
-        self.own.add(pid)
-        for _ in range(50):
-            if sweep.processes_now(pid).get(pid, {}).get("ppid") == 1:
+        for _ in range(100):
+            row = sweep.processes_now(pid).get(pid, {})
+            if row.get("ppid") == 1 and (ignore_term or "http.server" in row["command"] and "-c" not in row["command"]):
                 break
             time.sleep(0.05)
         return pid
@@ -232,11 +273,11 @@ class RealProcesses(Sandbox):
         return pid in sweep.processes_now(pid)
 
     def test_scan_then_clean_stops_exactly_the_picked_orphan(self):
-        with mock.patch.object(sweep, "OLD_PROCESS", 0):
+        with mock.patch.multiple(sweep, OLD_PROCESS=0, BUSY=1000):  # both just started, which is young and briefly busy
             one, two = self.orphan(), self.orphan()
             self.call("scan")
             ids = {i["pid"]: i for i in self.plan().values() if i["group"] == "processes"}
-            self.assertEqual((ids[one]["verdict"], ids[two]["verdict"]), ("safe", "safe"))
+            self.assertEqual((ids[one]["verdict"], ids[two]["verdict"]), ("safe", "safe"), (ids[one]["why"], ids[two]["why"]))
             code, out = self.call("clean", ids[one]["id"])
         self.assertEqual(code, 0)
         self.assertIn("done", out)
@@ -266,12 +307,22 @@ class RealProcesses(Sandbox):
             sweep.stop([[pid, now["start"], now["command"]]], grace=0.2)
         self.assertTrue(self.alive(pid))
 
-    def test_a_program_working_in_a_folder_protects_it(self):
+    def test_a_program_using_a_folder_protects_it_whatever_the_locale(self):
         spot = self.tmp / "Café work"
         spot.mkdir()
         self.orphan(cwd=spot)
-        self.assertTrue(any("working in it" in w for w in guard.Guard().holds(spot)))
-        self.assertTrue(any("working in it" in w for w in guard.Guard().holds(str(spot).upper())) or not Path(str(spot).upper()).exists())
+        for lang in ("", "C", "en_US.UTF-8"):
+            with mock.patch.dict(os.environ, LANG=lang):
+                self.assertTrue(any("using it" in w for w in guard.Guard().holds(spot)), lang)
+
+    def test_an_open_file_or_a_command_line_protects_too(self):
+        spot = self.tmp / "scratchy"
+        touch(spot / "server.py", data=b"import time; f = open(__file__); time.sleep(60)")
+        p = subprocess.Popen([sys.executable, "-I", str(spot / "server.py")], cwd="/")
+        self.own.add(p.pid)
+        self.addCleanup(lambda: (self.end(p.pid), p.wait()))
+        time.sleep(0.4)
+        self.assertTrue(any("using it" in w for w in guard.Guard().holds(spot)))
 
 
 class Worktrees(Sandbox):
@@ -344,13 +395,58 @@ class Worktrees(Sandbox):
         touch(path / ".sweep-keep")
         self.assertIn("marked with .sweep-keep", self.one()["why"])
 
+    def test_changes_git_was_told_to_ignore(self):
+        path = self.tree()
+        sh("git", "update-index", "--skip-worktree", "a.txt", cwd=path)
+        touch(path / "a.txt", data=b"local secret")
+        age(path, 9)
+        self.assertEqual(self.one()["verdict"], "keep")
+        self.assertIn("told not to watch", self.one()["why"][0])
+
+    def test_ignored_renders_and_secrets_in_build_folders_are_shown(self):
+        path = self.tree()
+        with open(self.repo / ".git/info/exclude", "a") as f:
+            f.write("out/\nbuild/\n")
+        touch(path / "out/render-final.mp4")
+        touch(path / "build/.env")
+        age(path, 9)
+        self.assertEqual(self.one()["verdict"], "ask")
+        self.assertIn("2 of its files or folders", self.one()["why"][0])
+
+    def test_an_ignored_file_added_after_the_yes_stops_the_removal(self):
+        path = self.tree()
+        touch(path / ".env")
+        age(path, 9)
+        self.call("scan")
+        touch(path / "node_modules/late.js", 9 * DAY)
+        age(path, 9)
+        self.assertIn("changed since the scan", self.call("clean", next(iter(self.plan())))[1])
+        self.assertTrue(path.exists())
+
+    def test_a_paused_rebase_is_kept(self):
+        path = self.tree()
+        Path(sh("git", "rev-parse", "--path-format=absolute", "--git-dir", cwd=path), "rebase-merge").mkdir()
+        self.assertIn("paused", self.one()["why"][0])
+
+    def test_a_worktree_a_running_session_talks_about_is_kept(self):
+        path = self.tree()
+        touch(self.claude / f"projects/p/{sid(1)}.jsonl", 9 * DAY, f"cd {path}".encode())
+        self.assertEqual(self.one(live={sid(1): "/elsewhere"})["verdict"], "keep")
+
+    def test_a_repo_cannot_make_the_scan_run_its_programs(self):
+        path, trap = self.tree(), self.tmp / "ran"
+        sh("git", "config", "core.fsmonitor", f"touch {trap}; false", cwd=self.repo)
+        self.one()
+        self.assertFalse(trap.exists())
+        self.assertTrue(path.exists())
+
     def test_soft_reasons(self):
         path = self.tree(days=0)
         self.assertEqual(self.one()["verdict"], "ask")  # changed today
         touch(path / ".env", data=b"KEY=1")
         touch(path / "node_modules/x.js")
         age(path, 9)
-        self.assertEqual(self.one()["why"], ["holds files git ignores, which would go with it: .env"])
+        self.assertIn("deleted for good, not moved to the Trash: .env", self.one()["why"][0])
         (path / ".env").unlink()
         age(path, 9)
         sh("git", "remote", "set-head", "origin", "-d", cwd=self.repo)
@@ -422,10 +518,39 @@ class Scratch(Sandbox):
         d = self.make("101", where="s", days=0)
         self.assertEqual(self.find(mine=str(d / "scratchpad"))["101"]["why"], ["this session's own files"])
         self.call("scan", "--mine", d / "scratchpad")
+        touch(d / "scratchpad/written-after-the-yes.txt")
         _, out = self.call("clean", next(i for i, x in self.plan().items() if x["group"] == "scratch"))
         self.assertIn("in the Trash", out)
         self.assertTrue((d / "scratchpad").is_dir())
-        self.assertEqual(os.listdir(d / "scratchpad"), [])
+        self.assertEqual(os.listdir(d / "scratchpad"), ["written-after-the-yes.txt"])
+
+    def test_a_folder_a_running_session_names_is_kept(self):
+        self.make(sid(1))
+        touch(self.claude / f"projects/p/{sid(2)}.jsonl", 9 * DAY, f"open /private/tmp/claude-501/-Users-me-app/{sid(1)}/scratchpad/out.png".encode())
+        self.assertEqual(self.find(self.guard(live={sid(2): "/x"}))[sid(1)]["verdict"], "keep")
+
+    def test_commits_that_only_live_in_here_are_kept(self):
+        d = self.make(sid(1))
+        sh("git", "init", "-q", "--bare", d / "scratchpad/hub.git")
+        self.assertIn("a bare git repo is inside", self.find()[sid(1)]["why"])
+        clone = d / "scratchpad/clone"
+        sh("git", "clone", "-q", d / "scratchpad/hub.git", clone)
+        touch(clone / "a")
+        sh("git", "add", ".", cwd=clone)
+        sh("git", "commit", "-qm", "x", cwd=clone)
+        sh("git", "push", "-q", "origin", "HEAD", cwd=clone)
+        self.assertTrue(any("only pushed to another folder in here" in w for w in self.find()[sid(1)]["why"]))
+
+    def test_an_unreadable_folder_is_reported_not_silent(self):
+        d = self.make(sid(1))
+        os.chmod(d / "scratchpad", 0)
+        try:
+            self.assertEqual(self.find()[sid(1)]["verdict"], "keep")
+            os.chmod(d.parent, 0)
+            self.assertIn("unreadable", self.call("scan")[1])
+        finally:
+            os.chmod(d.parent, 0o755)
+            os.chmod(d / "scratchpad", 0o755)
 
     def test_memory_that_names_it(self):
         self.make("101", where="s")
@@ -450,12 +575,12 @@ class Chats(Sandbox):
 
     def test_only_old_quiet_chats_and_never_memory_or_strays(self):
         self.chat(1)
-        self.chat(2, days=5)  # under the floor even when asked for 3 days
+        self.chat(2, days=5)
         touch(self.chat(3).with_suffix("") / "tool-results/r.txt", 0)  # one fresh part keeps the whole chat
         self.chat(4)
         touch(self.claude / "projects/-Users-me-app/memory/MEMORY.md", 90 * DAY)
         touch(self.claude / "projects/-Users-me-app/notes.jsonl", 90 * DAY)
-        got = self.find(self.guard(live={sid(4): "/x"}), days=3)
+        got = self.find(self.guard(live={sid(4): "/x"}))
         self.assertEqual({k: v["verdict"] for k, v in got.items()}, {sid(1): "safe", sid(4): "keep"})
 
     def test_chats_the_app_still_lists(self):
@@ -490,7 +615,7 @@ class Chats(Sandbox):
         self.call("scan")
         with mock.patch.object(sweep, "digest", side_effect=lambda s, n=[0]: n.__setitem__(0, n[0] + 1) or str(n[0])):
             _, out = self.call("clean", "chats:safe")
-        self.assertIn("do not match", out)
+        self.assertIn("did not match", out)
         self.assertTrue(f.exists())
 
     def test_a_chat_used_after_the_scan_stays(self):
@@ -509,6 +634,72 @@ class Chats(Sandbox):
         self.assertIn("left alone", next(iter(got.values())))
         self.assertTrue(f.exists())
 
+    def test_one_listed_record_outweighs_an_archived_one(self):
+        self.chat(1)
+        self.record(1, "Archived", True)
+        touch(self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_9.json",
+              data=json.dumps(dict(sessionId="local_9", cliSessionId=sid(1), title="Open", isArchived=False)).encode())
+        self.assertEqual(self.find()[sid(1)]["verdict"], "keep")
+
+    def test_an_unreadable_app_record_holds_every_chat(self):
+        self.chat(1)
+        touch(self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json", data=b'{"sessionId": "loc')
+        self.assertEqual(self.find()[sid(1)]["verdict"], "keep")
+        self.assertIn("COULD NOT CHECK", self.call("scan")[1])
+
+    def test_a_half_emoji_in_a_title_breaks_nothing(self):
+        self.chat(1)
+        touch(self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json",
+              data=(b'{"sessionId":"local_1","cliSessionId":"' + sid(1).encode() + b'","title":"hi \\ud83d","isArchived":true}'))
+        self.call("scan")
+        self.assertIn("done", self.call("clean", next(iter(self.plan())))[1])
+
+    def test_parts_that_cannot_be_read_or_are_links_keep_the_chat(self):
+        f = self.chat(1)
+        (f.with_suffix("") / "link").symlink_to("/etc/hosts")
+        age(f.with_suffix(""), 10)
+        self.assertIn("parts of it cannot be archived", self.find()[sid(1)]["why"])
+
+    def test_hard_linked_files_archive_fine(self):
+        f = self.chat(1)
+        os.link(f, f.with_suffix("") / "same.jsonl")
+        age(f.with_suffix(""), 10)
+        self.call("scan")
+        self.assertIn("archived in", self.call("clean", "chats:safe")[1])
+
+    def test_codex_chats_come_back_too(self):
+        name = f"rollout-2026-10-01T10-00-00-{sid(7)}.jsonl"
+        f = touch(self.home / ".codex/sessions/2026/10/01" / name, 10 * DAY, b"codex")
+        self.call("scan")
+        self.call("clean", "chats:safe")
+        self.assertFalse(f.exists())
+        self.call("restore", sid(7))
+        self.assertEqual(f.read_bytes(), b"codex")
+
+    def test_restore_takes_words_in_any_order(self):
+        f = self.chat(1)
+        self.record(1, "Fix the login page", True)
+        self.call("scan")
+        self.call("clean", next(iter(self.plan())))
+        self.call("restore", "login", "fix")
+        self.assertTrue(f.exists())
+
+    def test_an_interrupted_restore_never_looks_finished(self):
+        f = self.chat(1, data=b"x" * 5000)
+        self.call("scan")
+        self.call("clean", "chats:safe")
+        with mock.patch.object(sweep.shutil, "copyfileobj", side_effect=lambda a, b: b.write(a.read(100)) and (_ for _ in ()).throw(OSError("disk full"))):
+            with contextlib.suppress(OSError):
+                self.call("restore", sid(1))
+        self.assertFalse(f.exists())
+        self.call("restore", sid(1))
+        self.assertEqual(f.stat().st_size, 5000)
+
+    def test_the_age_floor_cannot_be_talked_round(self):
+        for days in ("3", "nan", "-1"):
+            with self.assertRaises(SystemExit):
+                self.call("scan", "--days", days)
+
     def test_archive_names_never_collide(self):
         self.chat(1)
         with mock.patch.object(sweep.time, "strftime", lambda *a: "X"):
@@ -517,6 +708,20 @@ class Chats(Sandbox):
             target, _ = sweep.pack(list(self.find().values()))
         self.assertEqual(target.name, "chats-X-1.tgz")
         self.assertEqual((folder / "chats-X.index.txt").read_bytes(), b"keep me")
+
+    def test_restored_chats_survive_claudes_own_cleanup(self):
+        f = self.chat(1, days=60)
+        self.call("scan")
+        self.call("clean", "chats:safe")
+        self.call("restore", sid(1))
+        self.assertLess(time.time() - f.stat().st_mtime, DAY)
+
+    def test_a_vague_restore_lists_instead_of_restoring(self):
+        files = [self.chat(n) for n in range(1, 6)]
+        self.call("scan")
+        self.call("clean", "chats:safe")
+        self.assertIn("5 archived chats match", self.call("restore", "app")[1])
+        self.assertFalse(any(f.exists() for f in files))
 
     def test_restore_ignores_paths_that_leave_the_chats_folder(self):
         folder = self.home / "Archives/claude-chats"
@@ -532,6 +737,29 @@ class Chats(Sandbox):
         for n in ("rollout-2026-10-01T10-00-00-a.jsonl", "notes.jsonl", "rollout-b.txt"):
             touch(self.home / ".codex/sessions/2026/10/01" / n, 10 * DAY)
         self.assertEqual([i["sid"] for i in self.find().values()], ["rollout-2026-10-01T10-00-00-a"])
+
+
+class LiveSessions(Sandbox):
+    def record(self, pid, started):
+        touch(self.claude / f"sessions/{pid}.json", data=json.dumps(dict(pid=pid, sessionId=sid(pid), cwd="/x", startedAt=started * 1000)).encode())
+
+    def live(self, rows):
+        with mock.patch.object(guard, "run", lambda *a, **k: ("\n".join(rows), True) if a[0] == "ps" else ("", True)):
+            return set(guard.Guard().live) - {sid(99)}
+
+    def test_every_way_claude_can_run(self):
+        now = time.time()
+        for pid in (1, 2, 3):
+            self.record(pid, now - 3600)
+        rows = ["  1  1  1:00:00 " + CLAUDE, "  2  1  1:00:00 node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js", "  3  1  10:00 /bin/zsh"]
+        self.assertEqual(self.live(rows), {sid(1), sid(2)})  # 3: the pid went to a program that started later
+
+    def test_a_failed_ps_keeps_every_recorded_session(self):
+        self.record(1, time.time())
+        with mock.patch.object(guard, "run", lambda *a, **k: ("", False)):
+            g = guard.Guard()
+        self.assertIn(sid(1), g.live)
+        self.assertIn("which Claude sessions are running (ps failed)", g.unchecked)
 
 
 class Contract(Sandbox):
@@ -554,7 +782,7 @@ class Contract(Sandbox):
         d = self.seed()
         self.assertEqual(self.call("clean", "scratch:safe")[0], 2)
         self.call("scan")
-        plan = self.claude / "sweep/plan.json"
+        plan = self.claude / f"sweep/plans/{sid(99)}.json"
         plan.write_text(json.dumps({**json.loads(plan.read_text()), "made": time.time() - 3 * 3600}))
         self.assertEqual(self.call("clean", "scratch:safe")[0], 2)
         self.assertTrue(d.exists())
@@ -571,6 +799,8 @@ class Contract(Sandbox):
         self.call("scan")
         key = next(iter(self.plan()))
         self.assertIn("refused: on the keep list", self.call("clean", key)[1])
+        self.keep()
+        self.assertIn("refused", self.call("clean", key)[1])  # it was shown as kept, so nobody picked it
         self.assertTrue(d.exists())
 
     def test_group_pick_means_what_was_shown_not_what_is_safe_now(self):
@@ -586,7 +816,7 @@ class Contract(Sandbox):
         d = self.seed()
         self.call("scan")
         touch(d / "scratchpad/b.png")
-        self.assertIn("something new since the scan", self.call("clean", "scratch:safe")[1])
+        self.assertIn("changed since the scan", self.call("clean", "scratch:safe")[1])
         self.assertTrue(d.exists())
 
     def test_an_asked_item_goes_when_picked_and_nothing_changed(self):
@@ -599,6 +829,14 @@ class Contract(Sandbox):
         self.assertFalse(d.exists())
         self.assertIn("in the Trash", (self.claude / "sweep/log.jsonl").read_text())
 
+    def test_an_asked_item_changed_after_the_scan_stays(self):
+        d = self.seed()
+        touch(d / "scratchpad/a.png", 600, b"x" * 5000)  # ten minutes ago, so it is asked about
+        self.call("scan")
+        touch(d / "scratchpad/a.png", 60, b"y" * 5000)
+        self.assertIn("changed since the scan", self.call("clean", next(iter(self.plan())))[1])
+        self.assertTrue(d.exists())
+
     def test_a_broken_collector_is_reported_not_silent(self):
         with mock.patch.object(sweep, "find_scratch", side_effect=PermissionError("nope")):
             _, out = self.call("scan")
@@ -606,9 +844,65 @@ class Contract(Sandbox):
         self.assertIn("session scratch (PermissionError: nope)", out)
         self.assertNotIn("Nothing to clean.", out)
 
-    def test_an_unreadable_keep_line_is_reported(self):
-        self.keep("pth /oops")
-        self.assertIn("does not understand: pth /oops", self.call("scan")[1])
+    def test_a_broken_keep_list_stops_all_cleaning(self):
+        d = self.seed()
+        self.call("scan")
+        key = next(iter(self.plan()))
+        for broken in (b"pth /oops", b"path /caf\xe9"):
+            touch(self.claude / "sweep/keep/me.txt", data=broken)
+            self.assertIn("keep list could not be read", self.call("clean", key)[1])
+            self.assertIn("nothing can be cleaned until it is fixed", self.call("scan")[1])
+        self.assertTrue(d.exists())
+
+    def test_keep_lines_with_comments_and_hashes(self):
+        for name in ("C#/app", "demo"):
+            (self.home / name).mkdir(parents=True)
+        self.call("keep", "path", self.home / "C#/app")
+        self.keep(f"path {self.home}/demo      # nothing in it is touched", "# a note", "")
+        g = self.guard()
+        self.assertTrue(g.off_limits(self.home / "C#/app/x"))
+        self.assertTrue(g.off_limits(self.home / "demo/x"))
+        self.assertTrue(g.keeps_ok)
+
+    def test_each_session_has_its_own_plan(self):
+        d = self.seed()
+        self.call("scan")
+        with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=sid(98)):
+            self.assertEqual(self.call("clean", "scratch:safe")[0], 2)
+        self.assertTrue(d.exists())
+
+    def test_all_the_safe_ones_means_the_ones_that_were_printed(self):
+        for n in range(1, 21):
+            d = self.scratch / "-p" / sid(n)
+            touch(d / "scratchpad/a.png", data=b"x" * 5000)
+            age(d, 9)
+        self.assertIn("and 5 smaller ones", self.call("scan")[1])
+        self.call("clean", "scratch:safe")
+        self.assertEqual(len(list((self.scratch / "-p").iterdir())), 5)
+
+    def test_what_was_done_is_logged_even_if_the_rest_fails(self):
+        self.seed()
+        d = self.scratch / "-p" / sid(2)
+        touch(d / "scratchpad/a.png", data=b"x" * 5000)
+        age(d, 9)
+        self.call("scan")
+        real, calls = sweep.clear_scratch, []
+
+        def second_breaks(it):
+            calls.append(it)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return real(it)
+        with mock.patch.object(sweep, "clear_scratch", second_breaks), contextlib.suppress(KeyboardInterrupt):
+            self.call("clean", "scratch:safe")
+        self.assertEqual((self.claude / "sweep/log.jsonl").read_text().count("in the Trash"), 1)
+
+    def test_a_check_that_breaks_during_clean_says_so(self):
+        d = self.seed()
+        self.call("scan")
+        with mock.patch.object(sweep, "find_scratch", side_effect=PermissionError("nope")):
+            self.assertIn("could not be checked again", self.call("clean", "scratch:safe")[1])
+        self.assertTrue(d.exists())
 
     def test_no_trash_tool_means_nothing_moves(self):
         d = self.seed()
