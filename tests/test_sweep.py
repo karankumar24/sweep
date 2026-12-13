@@ -61,10 +61,12 @@ class Sandbox(unittest.TestCase):
         (self.claude / "projects").mkdir(parents=True)
         (self.claude / "sessions").mkdir()
         self.trashed.mkdir()
+        # git may tidy up in the background after a commit, and its lock files come and go while a test looks at the repo
+        (self.tmp / "gitconfig").write_text("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
         self.bin.write_text(f'#!/bin/sh\nfor f in "$@"; do mv "$f" "{self.trashed}/$(basename "$f").$RANDOM"; done\n')
         self.bin.chmod(0o755)
         env = dict(HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.claude), CLAUDE_CODE_TMPDIR=str(self.tmp / "t"), CLAUDE_CODE_SESSION_ID=sid(99),
-                   GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_CONFIG_GLOBAL=str(self.tmp / "gitconfig"), GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
                    GIT_COMMITTER_EMAIL="t@t", SWEEP_SCAN_DIRS=str(self.home / "code"))
         for p in (mock.patch.dict(os.environ, env), mock.patch.object(guard, "TRASH", str(self.bin))):
             p.start()
