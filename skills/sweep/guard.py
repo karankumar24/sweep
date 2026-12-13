@@ -389,10 +389,13 @@ class Guard:
             out = [run("crontab", "-l")[0]]
             for f in self.listed(home() / "Library/LaunchAgents", "your login items"):
                 try:
-                    with open(f, "rb") as fh:
-                        out += words(plistlib.load(fh))
-                except Exception:  # noqa: BLE001 - plistlib raises many kinds, and a file it cannot read starts nothing
+                    data = f.read_bytes()
+                except OSError:
                     continue
+                try:
+                    out += words(plistlib.loads(data))
+                except Exception:  # noqa: BLE001 - plistlib raises many kinds; then its text as it is
+                    out.append(data.decode("utf-8", "replace"))
             self._jobs = "\n".join(out)
         return self._jobs
 
