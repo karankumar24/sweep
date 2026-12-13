@@ -4,7 +4,7 @@
 
 # Clean up after your agents
 
-**Finds the dev servers, browsers, worktrees and old chat logs that Claude Code and Codex left behind on your Mac, and removes only what it can prove nobody needs.**
+**Finds what Claude Code and Codex left running or piling up on your Mac, proves nobody needs it, asks once, and cleans what you pick.**
 
 <a href="https://github.com/karankumar24/sweep/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/karankumar24/sweep/ci.yml?branch=main&style=flat-square&label=ci" alt="ci"></a>
 <a href="#install"><img src="https://img.shields.io/badge/macOS-only-555555?style=flat-square" alt="macOS only"></a>
@@ -14,45 +14,43 @@
 
 ---
 
-Agents start things and forget them. A dev server from Tuesday still holds port 5173, test browsers idle in the background, worktrees pile up for branches that merged days ago, and old chat logs fill gigabytes. sweep finds them, stops what nobody is using, and asks about the rest.
+Agents start things and forget them. A dev server from Tuesday still holds port 5173, test browsers idle in the background, worktrees pile up for branches that merged days ago, and finished sessions leave gigabytes of temporary files. sweep finds them.
 
 ```text
 You:     /sweep
 
-Claude:  Stopped
-         • vite on port 5173 in ~/code/shop. Its session ended 3 days ago and
-           nothing is connected to it.
+Claude:  Here's what nobody needs any more. Which should go?
 
-         Kept
-         • A headless Chrome in ~/code/shop. Its session is still running.
+         [ ] Stop vite on port 5173 in ~/code/shop. Its session ended 3 days
+             ago and nothing is connected to it.
+         [ ] Temporary files of 2 finished sessions (2.4 GB). To the Trash.
+         [ ] The fix-cart worktree (310 MB). Clean, pushed and merged.
 
-         Need your call
-         • next on port 3000. Its session ended, but only 6 hours ago.
-         • The fix-cart worktree: clean, pushed and merged.
-         • 1.8 GB of chat logs older than a week.
+         Left alone: the dev server on port 3000. A running session uses it.
+
+         Worth knowing: ~/code/notes has 12 uncommitted files and no remote,
+         so that work exists only on this Mac.
 ```
-
-Then it asks you about each one.
 
 ## How it stays safe
 
-- **It stops a process only with proof.** The session that started it has ended, nothing is connected to it, nobody is working in its folder, and it's over a day old. If it can't check one of those, it asks.
-- **Anything a running Claude session started is left alone.**
-- **Worktrees and files go only when you say yes.** Files go to the Trash, never straight to deletion.
-- **Projects never move.** Moving a repo would cut it off from its Claude sessions and memory, so sweep leaves every repo where it is.
-- **You can mark things to keep.** Drop an empty `.sweep-keep` file in any folder.
+- **Nothing happens before your pick.** One question, then it does exactly that.
+- **The rules are code, not good intentions.** Claude can't stop or delete anything itself. A tested script does, and it proves each item again right before it acts.
+- **In use means off limits.** Anything a running session started, works in or talks about is refused, whatever you or Claude pick.
+- **No proof, no "safe".** If a check can't run, sweep says so instead of guessing.
+- **You can take it back.** Files go to the Trash, worktrees keep their branch, and old chats go into an archive you can restore from.
 
-[The guide](docs/guide.md) covers the rest: keep lists, the optional startup reminder, and running the script on its own.
+[The guide](docs/guide.md) has the rest: what counts as proof, keep lists, and using the script on its own.
 
 ## Install
 
-Needs macOS and Python 3.9 or newer. Cleaning up files needs macOS 15 or newer; on older versions sweep still stops orphaned processes and removes merged worktrees. Paste this in your terminal:
+Needs macOS and Python 3.9 or newer, which comes with Apple's command line tools. Moving files to the Trash needs macOS 15; on older versions sweep still stops processes and removes worktrees. Paste this in your terminal:
 
 ```bash
 DIR=$(mktemp -d)
 git clone --depth 1 https://github.com/karankumar24/sweep.git "$DIR"
-mkdir -p ~/.claude/skills
-cp -r "$DIR/skills/sweep" ~/.claude/skills/
+mkdir -p ~/.claude/skills/sweep
+cp -R "$DIR/skills/sweep/." ~/.claude/skills/sweep/
 rm -rf "$DIR"
 ```
 
@@ -75,7 +73,7 @@ A plugin updates with one command (`claude plugin update sweep@sweep`), but its 
 
 ## Your data
 
-Everything runs on your Mac: no network calls, no telemetry. Files go to the Trash, so you can put them back until you empty it, and a worktree is removed only when everything in it is pushed. sweep never touches the Claude app's own data, your settings or Claude's memory. [SECURITY.md](SECURITY.md) has the details.
+Everything runs on your Mac: no network calls, no telemetry. sweep reads your recent Claude chats to see which files a session still talks about, and nothing from them leaves the machine. It never touches the Claude app's own data, your settings or Claude's memory. [SECURITY.md](SECURITY.md) has the details.
 
 ## Contributing
 

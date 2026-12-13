@@ -1,53 +1,49 @@
 ---
 name: sweep
-description: "Clean up what Claude Code and Codex leave behind on a Mac: orphaned dev servers, headless browsers, Blender -b renders and Codex brokers; hung Codex jobs; merged worktrees, gitignored bulk in worktrees, old session scratch and old transcripts; plus a storage and context check. Nothing is touched without proof, projects are never moved, and anything unproven is asked about. Use when the user says /sweep, cleanup, get rid of scratchpads, disk or storage full, tokens burning, or hung servers."
+description: "Cleans up what Claude Code and Codex leave running or piling up on a Mac: orphaned dev servers, headless browsers and background renders, merged git worktrees, finished sessions' scratch files, and old chats. Proves each thing is unused, asks once, then cleans only what was picked. Also points out things nobody thinks to check, such as work that exists only on this Mac or dev servers open to the network. Use for /sweep, clean up my machine, kill stale servers, leftover processes, scratchpads, temp files, worktrees, Mac slow or hot, disk full, or bringing back an archived chat."
+allowed-tools: Bash(python3 -I "${CLAUDE_SKILL_DIR}/sweep.py" scan *)
 ---
 
 # Sweep
 
-Script: `python3 -I "${CLAUDE_SKILL_DIR}/sweep.py"`. It is a dry run unless given `--apply`. `--selftest` runs its tests, `--explain <pid>...` explains a process and changes nothing, `--help` lists every flag.
+`S` below is `python3 -I "${CLAUDE_SKILL_DIR}/sweep.py"`. It finds things, proves what it can, and does the cleaning. Don't read its source. You explain, ask, and pass on the answer. macOS only.
 
-macOS only. If `uname` is not Darwin, say so and stop. Moving files to the Trash (steps 6–8) needs `/usr/bin/trash`, which ships with macOS 15 and later; if it is missing, skip those steps and say why.
+**Only the script stops, moves or removes anything.** Never do it yourself with `kill`, `rm`, `trash` or `git worktree remove`, even for something it declined: it declined for a reason it printed.
 
-Heavy scans (storage, worktree bulk, session scratch, old transcripts) wait up to 30 s while the 1-minute load is at or above the number of CPU cores (at least 8), then skip. `--gentle` runs at the lowest CPU and IO priority. Delete only with `/usr/bin/trash` (the user empties the Trash), never `rm`. Never touch the Claude app's data folder or VM, Claude Code's installed versions, global Claude Code settings, or `~/.claude/projects/*/memory/`.
+## 1. Scan
 
-## Rules: prove it, or keep it and ask
+Run `S scan --mine "<your scratchpad folder>"`. This changes nothing. Leave `--mine` out if you have no scratchpad.
 
-These rules cover every run and every kind of leftover, including kinds not named here. Nothing is killed, cleared, archived or removed because of its name, a pattern or its age alone. Act only on what a command proved. Anything unproven, unchecked or not covered here is **kept**, listed with its evidence, and asked about with AskUserQuestion. The steps below only apply these rules.
+- **safe**: proved unused. **ask**: something speaks against it, and the line says what. Everything kept is only counted (`--all` lists it).
+- **In use by a running session**: not leftovers. Leave them out of your question. If the user names one to stop, confirm that one, then `S stop ID`.
+- **COULD NOT CHECK**: say so. Don't call the Mac clean.
 
-- **A live owner means keep.** If anything up a process's parent chain is a Claude Code CLI or the Claude app, the process stays, whatever it runs. Dev servers whose parent is still running are listed under "Dev servers kept because their parent is running", with that parent.
-- **A proven orphan** has all of these: it was reparented to launchd (ppid 1), the Claude session that started it (`CLAUDE_PID`, read with `ps -E`) has exited, lsof shows nothing outside its own tree connected to its ports, no process in its tree is working inside a live session's folder, no keep declaration covers it, and it is older than `--hours` (24 by default; a younger one is `ask owner`, with its age). Only proven orphans are killed by `--apply`.
-- **Unproven means ask** (`ask owner`): no recorded owner, a live parent that is not Claude, a working directory inside a live session's folder, ports, clients or working directories that lsof could not check, or a kind sweep has no rule for (`unknown kind`).
-- **Stopping something on a yes.** An `ask owner` tree or a kept dev server is stopped only after the user says yes in AskUserQuestion, with `--apply --kill <pid>`. Right before each signal the script re-checks every pid's parent, start time and command, and skips any that changed (pid reuse).
-- **Codex job records** are marked failed only when they have been silent for 6 hours, their log shows no completed turn, and the Claude session recorded in them has exited, all re-checked right before writing. Anything else is `hung` and only reported.
-- **Worktrees** are `removable` only when clean, every commit is on a remote, HEAD is merged into `origin/HEAD`, no process or live session is working in them, and no keep declaration or `.sweep-keep` covers them. Pushed but unmerged, or a repo with no `origin/HEAD`, is `ask`: keep it unless the user says to remove it.
-- **Sessions** in the Claude app are archived only on the evidence in step 4.
-- **Files** (worktree bulk, session scratch, transcripts) are only listed by the script. They go to the Trash or an archive only on the user's yes, and only if a fresh dry run right before acting still shows them unprotected. Session scratch is a `candidate` only when its session is not live, nothing in it or its transcript changed for 3+ days, and it holds no git repo, no process's working directory and no keep declaration. Transcripts are only `<uuid>.jsonl` files with their `<uuid>/` folders, and Codex `rollout-*.jsonl` files; every archived copy must match its unchanged original (size and sha256) before the originals go to the Trash.
+If the user put a folder off limits for good, run `S keep path "<folder>"` first, then scan (`keep nomove` for a project that may be cleaned inside but must not move). For "I still use that one", just leave it out.
 
-## Steps
+## 2. Ask once
 
-1. Run `python3 -I "${CLAUDE_SKILL_DIR}/sweep.py" --gentle` and show its summary. If it says heavy scans were skipped, finish the light steps and say so; don't loop waiting.
-2. If `mcp__ccd_host__get_storage_usage` exists (the Claude desktop app), load it through ToolSearch and call it. Show one table: conversation history, worktrees, app scratch workspaces, session scratch, other Claude Code history, Codex sessions, app web cache, logs, free disk. Use the app's figures and fill the Codex and session-scratch rows from the script's Storage section. Without the tool, show the script's Storage section as it is.
-3. Run `python3 -I "${CLAUDE_SKILL_DIR}/sweep.py" --apply --quick`. If the user typed the sweep command, that approves this step; it acts only where the rules prove it. If you started sweep on your own (the user only said something like "my disk is full"), first show the `would kill` list and ask with AskUserQuestion before running it. Never pass `--remove-worktrees` or `--transcripts` here. Then ask with AskUserQuestion (keeping is the default) about each `ask owner` tree (command, chain, evidence), each kept dev server whose session looks idle or gone (owner, age), and each `hung` Codex job (cancel it with `/codex:cancel <id>` only on a yes, if the Codex plugin is installed).
-4. If `mcp__ccd_session_mgmt__list_sessions` exists, load it through ToolSearch and list up to 200 sessions. Archive with `mcp__ccd_session_mgmt__archive_session` only sessions whose `lastActivityAt` is more than 48 hours old, `isRunning` is false, not pinned, with no open PR (`prState` is not `OPEN`), and not the current session. Also skip sessions with a `branch` field (they own a worktree) and any session that started (`startedBy`) a session active in the last 48 hours. Archiving is reversible. If a field needed for a condition is missing or unclear, keep the session and list it. Report the count and titles. Without the tool, skip this step.
-5. If the dry run found `removable` worktrees, ask with AskUserQuestion (multiSelect when there are several), with removal first as the recommended option. If the user approved every one, run `python3 -I "${CLAUDE_SKILL_DIR}/sweep.py" --apply --quick --remove-worktrees` (it removes all `removable` worktrees). If they approved only some, rerun the dry run and remove each approved one that is still `removable` with `git -C <repo> worktree remove <path>`. List `ask` worktrees with keep as the recommended option; remove one only on the user's explicit yes, with `git -C <repo> worktree remove <path>` (never `--force`).
-6. Worktree bulk `candidate` rows (gitignored, untracked folders such as screenshots or build caches): if a live session is working in that checkout, first ask it (SendMessage) which folders it still needs. Then ask the user with AskUserQuestion (multiSelect, largest first, recommended = candidates unchanged for 3+ days). On a yes, rerun the dry run and trash only paths still `candidate`, with `/usr/bin/trash <path>`. `keep` rows are never offered. Say so in the option when a folder is a cache of downloads that would have to be fetched again.
-7. Session scratch `candidate` rows: ask the user with AskUserQuestion (multiSelect, largest first). On a yes, rerun the dry run and trash only paths still `candidate`, with `/usr/bin/trash <path>`. `keep` and `list only` rows are never offered.
-8. Old transcripts: if the dry run shows more than about 0.5 GB older than 7 days, ask with AskUserQuestion: archive (Recommended: one verified `.tgz` in `~/Archives/claude-chats` with an index, then the originals go to the Trash; chat logs compress only modestly, so expect a modest saving), trash without an archive, or skip. Also ask the age (7 days minimum; the script refuses less, and always skips live sessions, this session and memory folders). On a yes, rerun the dry run; if it still shows them, run `python3 -I "${CLAUDE_SKILL_DIR}/sweep.py" --apply --gentle --transcripts archive --days N` (or `--transcripts trash` if they chose no archive) in the background and report its `Transcript action` line.
-9. Claude app actions, from step 2, only if those tools exist: if worktrees held by sessions belong to sessions inactive 30+ days, call `mcp__ccd_host__clean_up_worktrees` with `older_than_days` 30 (it shows its own approval card; never set `include_uncommitted` or `delete_sessions` unless the user asked). For each worktree kept after archive, ask with AskUserQuestion before `mcp__ccd_host__discard_kept_worktree` (it discards uncommitted changes). If the web cache is over 0.5 GB, tell the user where the app's Clear cache button is (Settings, Storage). Leave the app's kept-ready worktrees alone.
-10. If `mcp__ccd_session_mgmt__get_usage` exists, call it. Above about 250k tokens in this session, recommend saving a handoff and starting a fresh session.
-11. Show the script's settings recommendations. Ask before editing any settings.
-12. Finish with a 3–5 line summary: trees killed, job records cleared, sessions archived, worktrees removed, GB trashed or archived (space returns when the Trash is emptied), free disk, and recommendations.
+Nothing to clean: say so in a line, add anything worth knowing, stop.
 
-For steps 6–8, show one list with exact paths and sizes in a single AskUserQuestion before anything moves, and act only on what was ticked. Make no backup copies: the Trash is the undo. If almost nothing is left to clean, say so and stop. Small files Claude wrote inside projects (screenshots, reports, old builds) are not sweep's job: if the declutter skill is installed, tell the user they can type `/declutter claude`.
+Otherwise ask one AskUserQuestion, multi-select, one option per group (or per item when there are few), biggest first. Each option says what it is, its size and what happens to it, in the user's words, without ids. Recommend what is safe. For "ask" items give the reason from the scan and don't recommend them. Before offering this session's own files, check that nothing you still need is in there, and copy results worth keeping into the project.
 
-## Never touch
+Where things go: files to the Trash; worktrees are removed and their branches stay, but files git ignores in them are gone for good, so name those; old chats into one verified archive in `~/Archives/claude-chats`, then the originals to the Trash. For old chats in the app's Archived list, say that they would open without their history until restored.
 
-- Read `~/.claude/sweep/keep/*.txt` first. `path /abs` means nothing inside it is moved, trashed or offered. `nomove /abs` means the folder is never moved or renamed, though leftovers inside it may go through step 6. A `nomove` listed as missing means a project has moved: tell the user.
-- Every `cwd` in `list_sessions` (archived ones too), every git repo and every folder with a matching `~/.claude/projects/` entry is `nomove`, listed or not. Moving one disconnects its Claude sessions and memory.
-- Before acting, look at what each live session is using: its folder, its scratch, and paths named in its recent transcript, including files in `/private/tmp` and data folders outside its project. All of those stay.
-- When the user says something is off limits, add it to `~/.claude/sweep/keep/never-touch.txt`, not to a project's memory, which other sessions never load.
+If the user already said "only what isn't needed", offer only the safe ones and mention the rest in a line. If they say it while picking, pass only the safe ids from their pick and say what you held back.
 
-## Keep declarations
+## 3. Clean
 
-A session that needs something left alone writes `~/.claude/sweep/keep/<name>.txt` with lines like `port 5266`, `pid 1234` or `path /abs/folder`, or puts an empty `.sweep-keep` file in the folder. Sweep also keeps bulk folders changed in the last 24 hours, folders a process is working in, folders named in another live session's transcript, and anything git tracks. Declarations that no longer resolve (pid gone, nothing listening, path missing) are listed as `stale keep` for the user; the script never edits keep files, and Claude only adds to `never-touch.txt` when the user puts something off limits.
+`S clean ID ID ...` with exactly what was picked and a 10-minute timeout. `scratch:safe` stands for every safe item the scan printed in that group. It proves each one again first, so an item can come back NOT DONE. Report that; don't work around it. To try again, scan again and ask again.
+
+`--no-archive` sends old chats straight to the Trash. Only when the user asked for that.
+
+## 4. Finish
+
+In a few lines: what was cleaned and how much, what was not and why, then "Worth knowing" in plain words with the fix for each. The space comes back when the user empties the Trash. Offer `S hide ID` for a line they don't care about. No general tips.
+
+In the Claude desktop app (tools named `mcp__ccd_*`), read [references/desktop-app.md](references/desktop-app.md) if the user asked about sessions in the sidebar or the app's own storage.
+
+## Afterwards
+
+- "Where did X go?": `~/.claude/sweep/log.jsonl` has what was cleaned, when and why.
+- "Bring that chat back": `S restore <words from its title, project or id>`. If several match, it lists them: ask which, then pass those ids.
+- Files Claude left inside projects (screenshots, reports, old builds) and unused code are the declutter skill's job: `/declutter claude`.
