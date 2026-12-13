@@ -6,10 +6,10 @@ The [README](../README.md) covers what sweep is for and how to install it. This 
 
 | What | Called safe when | What happens to it |
 |---|---|---|
-| **Programs:** dev servers, test browsers, `python -m http.server`, background Blender renders, `caffeinate`, Codex helpers | its parent is gone, the Claude session that started it has ended, nothing is connected to it, no session works in its folder, it is over a day old, and it is not busy | stopped |
-| **Worktrees** | everything is committed and pushed, the main branch already has it all (squash merges count), nothing works in it, git has not locked it, no running session talks about it, and it holds no ignored files such as `.env` | `git worktree remove`, never with `--force`; the branch stays. Ignored files in it are deleted for good, so they always make it an "ask" |
-| **Session scratch** in `/private/tmp/claude-<you>` | its session has ended, no running or recent chat names it, it holds no unpushed git work, and nothing changed for 3 days | Trash |
-| **Old chats** from Claude Code and Codex | untouched for a week, and the desktop app does not list them | packed into one archive in `~/Archives/claude-chats`, every file compared with its original, then the originals go to the Trash |
+| **Programs:** dev servers, test browsers, `python -m http.server`, background Blender renders, `caffeinate`, Codex helpers | its parent is gone, the Claude session that started it has ended, nothing is connected to it and it is connected to nothing outside this Mac, no session works in a folder it uses, it is over a day old, and it is not busy. Background renders are always asked about | stopped |
+| **Worktrees** | everything is committed and pushed, the main branch already has it all (squash merges count), nothing works in it, git has not locked it, no running session and no session in the app's sidebar uses it, no other repo or worktree is inside it, and it holds no ignored files such as `.env` | `git worktree remove`, never with `--force`; the branch stays. Ignored files in it are deleted for good, so they always make it an "ask" |
+| **Session scratch** in `/private/tmp/claude-<you>` | its session has ended and is gone from the app's sidebar, no running or recent chat names it, it holds no unpushed git work, and nothing changed for 3 days | Trash |
+| **Old chats** from Claude Code and Codex | untouched for a week, and the desktop app does not list them | packed into one archive in `~/Archives/claude-chats`, every file compared with its original, then the originals go to the Trash. `restore` checks the archive for damage before it uses it |
 
 Anything that misses one of these is either **ask**, with the reason next to it, or **keep**, which sweep refuses to clean. In use, on your keep list, uncommitted or unpushed always means keep.
 
@@ -43,7 +43,7 @@ port 5266
 pid 1234
 ```
 
-An empty file named `.sweep-keep` protects the folder it is in.
+An empty file named `.sweep-keep` protects the folder it is in and everything below. The list in `~/.claude` counts even if you run Claude with another config folder.
 
 ## Using the script yourself
 
