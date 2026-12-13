@@ -907,10 +907,12 @@ class Chats(Sandbox):
         folder.mkdir(parents=True)
         with tarfile.open(folder / "claude-codex-chats-2026-12-09-014356.tgz", "w:gz") as tar:
             tar.add(f, arcname=os.path.relpath(f, self.home))
+            tar.add(f, arcname=os.path.relpath(f.with_name("._" + f.name), self.home))  # the Mac's own tar adds these
         touch(folder / "claude-codex-chats-2026-12-09-014356.index.txt", data=f"kind\tproject\tsession\nclaude\t-Users-me-app\t{sid(1)}\n".encode())
         f.unlink()
         self.call("restore", sid(1))
         self.assertEqual(f.read_bytes(), b"hello")
+        self.assertEqual([x.name for x in f.parent.glob("._*")], [])
 
     def test_a_vague_restore_lists_instead_of_restoring(self):
         files = [self.chat(n) for n in range(1, 6)]

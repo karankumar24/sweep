@@ -674,7 +674,7 @@ def restore(words):
             with tarfile.open(archive) as tar:
                 for m in tar:
                     target = home() / m.name
-                    ok = (m.isfile() and any(i in m.name for i in ids) and not os.path.lexists(target)
+                    ok = (m.isfile() and not target.name.startswith("._") and any(i in m.name for i in ids) and not os.path.lexists(target)
                           and any(inside(target.parent, folder) for folder in chat_folders()))
                     if ok:
                         target.parent.mkdir(parents=True, exist_ok=True)
