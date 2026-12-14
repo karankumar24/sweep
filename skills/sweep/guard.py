@@ -25,6 +25,7 @@ import unicodedata
 DAY = 86400
 PLAN_HOURS = 2  # a picked id is only good while the owner can still remember what they saw
 TRASH = "/usr/bin/trash"  # ships with macOS 15 and later
+SHARED_JOBS = ("/Library/LaunchAgents", "/Library/LaunchDaemons")  # what starts by itself for everyone on this Mac
 # A running Claude Code, matched on the program, never on arguments: ".../MacOS/claude ...", "claude ...", ".../claude/versions/2.1.0 ...",
 # "node .../claude-code/cli.js ...".
 CLAUDE_EXE = re.compile(r"^(?:/(?:[^ ]| (?!-))*?/MacOS/claude(?=\s|$)|(?:\S*/)?claude(?:\.exe)?(?=\s|$)|/(?:[^ ]| (?!-))*?/claude/versions/[^ /]+(?=\s|$)"
@@ -162,8 +163,10 @@ def fingerprint(paths):
 
 
 def plain(text):
-    """Text that can always be printed and saved, whatever a chat title holds."""
-    return str(text).encode("utf-8", "replace").decode("utf-8")
+    """Text that can always be printed and saved, on one line, whatever a file name or chat title holds. A line break in a name could
+    pass for another row of the report, and a control character could change what the terminal shows."""
+    text = str(text).encode("utf-8", "replace").decode("utf-8")
+    return "".join(c if c.isprintable() or unicodedata.category(c) == "Zs" or c == "\u200d" else "\ufffd" for c in text)
 
 
 def find(path, names):
@@ -216,6 +219,7 @@ class Guard:
         self.now = time.time()
         self.unchecked = []  # what could not be looked at, in words, for the report
         self.mine, self._index, self._sessions, self._jobs, self._ran, self._handoffs = {os.getpid()}, None, None, None, None, None
+        self.live_ok = True  # False when we could not see every running program and session
         self.cwds, self.opened, self.cwds_ok = self._open()
         if not self.cwds_ok:
             self.unchecked.append("which folders and files running programs are using (lsof failed)")
@@ -254,7 +258,7 @@ class Guard:
         """Live sessions as {session id: folder}, folders of running Claudes that left no session record, and [(pid, command)] of
         every program except this one and what started it (those pids are kept in self.mine)."""
         out, ok = run("ps", "-axwwo", "pid=,ppid=,etime=,command=")
-        claudes, started, parents, commands = set(), {}, {}, {}
+        claudes, started, parents, commands, before = set(), {}, {}, {}, len(self.unchecked)
         for line in out.splitlines():
             pid, ppid, etime, command = (line.split(None, 3) + ["", "", ""])[:4]
             if pid.isdigit() and ppid.isdigit():
@@ -276,6 +280,7 @@ class Guard:
             if not ok or pid in claudes or (pid in started and started[pid] <= made + 60):
                 live[sid] = d.get("cwd") or ""
                 recorded.add(pid)
+        self.live_ok = len(self.unchecked) == before
         if self.self_id:
             live.setdefault(self.self_id, here())
         mine, pid = {os.getpid()}, os.getppid()
@@ -343,7 +348,7 @@ class Guard:
 
     def programs(self, path, skip=()):
         """Hard reasons from programs: one works in path, has a file in it open, or was started with its path. skip: pids to ignore."""
-        if not self.cwds_ok:
+        if not (self.cwds_ok and self.live_ok):
             return ["could not check whether a program is using it"]
         if self._index is None:
             self._index = sorted([(same_name(os.path.realpath(c)), p) for p, c in self.cwds.items()] + [(same_name(f), p) for p, f in self.opened])
@@ -393,12 +398,13 @@ class Guard:
         return False
 
     def jobs(self):
-        """What the owner's login items and cron jobs run, one per line, with the home folder written out."""
+        """What login items, background services and cron jobs run, one per line, with the home folder written out."""
         if self._jobs is None:
             def words(x):
                 return [w for v in (x.values() if isinstance(x, dict) else x) for w in words(v)] if isinstance(x, (dict, list)) else [str(x)]
             out = ["cron " + x for x in run("crontab", "-l")[0].splitlines() if x.strip() and not x.lstrip().startswith("#")]
-            for f in self.listed(home() / "Library/LaunchAgents", "your login items"):
+            folders = (home() / "Library/LaunchAgents", *SHARED_JOBS) if sys.platform == "darwin" else (home() / ".config/systemd/user", home() / ".config/autostart")
+            for f in (f for d in folders for f in self.listed(d, "what starts by itself")):
                 try:
                     data = f.read_bytes()
                 except OSError:
@@ -407,7 +413,7 @@ class Guard:
                     out.append(" ".join(words(plistlib.loads(data))))
                 except Exception:  # noqa: BLE001 - plistlib raises many kinds; then its text as it is
                     out.append(data.decode("utf-8", "replace"))
-            self._jobs = [re.sub(r"(?<![\w/])~(?=/)|\$HOME\b|\$\{HOME\}", lambda _: str(home()), " ".join(x.split())) for x in out]
+            self._jobs = [re.sub(r"(?<![\w/])~(?=/)|\$HOME\b|\$\{HOME\}|%h(?=/)", lambda _: str(home()), " ".join(x.split())) for x in out]
         return self._jobs
 
     def handed_over(self, path):
@@ -551,6 +557,7 @@ def write_private(path, text):
 def item(group, identity, verdict, title, why, **more):
     """One thing that could be cleaned. The id comes from what it is, so a later scan cannot give it to something else."""
     key = hashlib.sha256(f"{group}|{identity}".encode("utf-8", "replace")).hexdigest()[:7]
+    more = {**more, "detail": plain(more["detail"])} if "detail" in more else more
     return dict(id=group[0] + key, group=group, verdict=verdict, title=plain(title), why=[plain(w) for w in why], bytes=more.pop("bytes", 0), **more)
 
 

@@ -1001,9 +1001,9 @@ def report(plan, everything=False):
                 reasons[i["why"][0].split(":")[0]] = reasons.get(i["why"][0].split(":")[0], 0) + 1
             lines.append("  " + "; ".join(f"{n}× {why}" for why, n in sorted(reasons.items(), key=lambda x: -x[1])[:5]))
     if plan["notes"]:
-        lines += ["", "Worth knowing (sweep never acts on these)"] + [f"  {n['id']}  {n['text']}" for n in plan["notes"]]
+        lines += ["", "Worth knowing (sweep never acts on these)"] + [f"  {n['id']}  {plain(n['text'])}" for n in plan["notes"]]
     if plan["unchecked"]:
-        lines += ["", "COULD NOT CHECK (so nothing here may be called clean)"] + [f"  {u}" for u in plan["unchecked"]]
+        lines += ["", "COULD NOT CHECK (so nothing here may be called clean)"] + [f"  {plain(u)}" for u in plan["unchecked"]]
     if not offered and not plan["unchecked"]:
         lines += ["", "Nothing to clean."]
     return "\n".join(lines), printed
@@ -1032,7 +1032,7 @@ def clean(args):
         """Say it and log it right away: if this is cut short, what was already done is on record."""
         was, worked = picked[key], outcome.startswith(("stopped", "removed", "in the Trash", "archived"))
         tally[0], tally[1] = tally[0] + worked, tally[1] + (was["bytes"] if worked else 0)
-        print(f"{'done' if worked else 'NOT DONE'}  {key}  {was['title']}: {outcome}", flush=True)
+        print(f"{'done' if worked else 'NOT DONE'}  {key}  {was['title']}: {plain(outcome)}", flush=True)
         cleaned.update({key} if worked else ())
         try:
             guard.record(state("log.jsonl"), dict(when=time.strftime("%Y-%m-%d %H:%M:%S"), what=was["title"], group=was["group"],
