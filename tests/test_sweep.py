@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import signal
 import subprocess
 import sys
@@ -68,7 +69,7 @@ class Sandbox(unittest.TestCase):
         env = dict(HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.claude), CLAUDE_CODE_TMPDIR=str(self.tmp / "t"), CLAUDE_CODE_SESSION_ID=sid(99),
                    GIT_CONFIG_GLOBAL=str(self.tmp / "gitconfig"), GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
                    GIT_COMMITTER_EMAIL="t@t", SWEEP_SCAN_DIRS=str(self.home / "code"))
-        for p in (mock.patch.dict(os.environ, env), mock.patch.object(guard, "TRASH", str(self.bin))):
+        for p in (mock.patch.dict(os.environ, env), mock.patch.object(guard, "TRASH", str(self.bin)), mock.patch.object(guard, "SHARED_JOBS", ())):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(subprocess.run, ["/bin/rm", "-rf", str(self.tmp)])
@@ -1352,6 +1353,28 @@ class LiveSessions(Sandbox):
             g = guard.Guard()
         self.assertIn(sid(1), g.live)
         self.assertIn("which Claude sessions are running (ps failed)", g.unchecked)
+
+    def test_when_programs_or_sessions_cannot_be_seen_nothing_is_called_unused(self):
+        thing, real = touch(self.home / "code/x/a.txt", age=9 * DAY), guard.run
+        self.assertEqual(guard.Guard().holds(thing), [])
+        with mock.patch.object(guard, "run", lambda *a, **k: ("", False) if a[0] == "ps" else real(*a, **k)):
+            self.assertIn("could not check whether a program is using it", guard.Guard().holds(thing))
+        (self.claude / "sessions").chmod(0)
+        try:
+            self.assertIn("could not check whether a program is using it", guard.Guard().holds(thing))
+        finally:
+            (self.claude / "sessions").chmod(0o700)
+
+    def test_background_services_for_everyone_count_too(self):
+        thing, jobs = touch(self.home / "code/x/run.sh", age=9 * DAY), self.tmp / "LaunchDaemons"
+        touch(jobs / "x.plist", data=plistlib.dumps(dict(ProgramArguments=["/bin/sh", str(thing)])))
+        with mock.patch.object(guard, "SHARED_JOBS", (str(jobs), str(self.tmp / "none"))):
+            self.assertIn("starts by itself", guard.Guard().holds(thing)[0])
+
+    def test_a_name_cannot_pass_for_another_row(self):
+        it = guard.item("chats", "x", "ask", "a\n  safe  c0000000  9 GB\x1b[2J\u202e", ["b\rc"], detail="d\u2028e")
+        self.assertEqual((it["title"], it["why"], it["detail"]), ("a\ufffd  safe  c0000000  9 GB\ufffd[2J\ufffd", ["b\ufffdc"], "d\ufffde"))
+        self.assertEqual(guard.plain("caf\u00e9 \U0001f469\u200d\U0001f4bb \u2764\ufe0f 10\u202fMB"), "caf\u00e9 \U0001f469\u200d\U0001f4bb \u2764\ufe0f 10\u202fMB")
 
 
 class Contract(Sandbox):

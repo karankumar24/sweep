@@ -7,7 +7,7 @@ sweep runs locally and makes no network calls: the git it runs is not allowed to
 - the process list (`ps`, including each process's environment for `CLAUDE_PID`), open ports and working folders (`lsof`)
 - git state of repos where Claude has worked, plus `~/dev`, `~/code`, `~/projects` and `~/src`
 - the text of running and recent Claude Code chats, to see which files and folders a session still talks about
-- names, sizes and dates under `~/.claude`, `~/.codex`, Claude Code's temporary folder, a few tool caches, `~/Library/LaunchAgents` and your cron table, and the desktop app's session titles and folders
+- names, sizes and dates under `~/.claude`, `~/.codex`, Claude Code's temporary folder, a few tool caches, login items and background services (`~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`), your cron table, and the desktop app's session titles and folders
 
 It writes `~/.claude/sweep/` (the last scan, a log of what was cleaned, your keep list) and, when you archive chats, `~/Archives/claude-chats/`. Both are readable only by you.
 
