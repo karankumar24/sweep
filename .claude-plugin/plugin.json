@@ -1,6 +1,6 @@
 {
   "name": "sweep",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Finds what Claude Code and Codex left running or piling up: orphaned dev servers and browsers, merged worktrees, finished sessions' scratch, old chats. Proves each is unused, asks once, cleans what you pick. macOS only.",
   "author": {
     "name": "Karan Kumar",
