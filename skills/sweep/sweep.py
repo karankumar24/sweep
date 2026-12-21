@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -38,11 +39,13 @@ from guard import (  # noqa: E402
 
 OLD_PROCESS = 24      # hours; a younger orphan may be about to be picked up again
 QUIET_SCRATCH = 3     # days without a change before scratch counts as finished
+QUIET_BRANCH = 7      # days; a younger merged branch may have been made for work that has not started
 MIN_CHAT_DAYS = 7     # chats younger than this are never offered
 BUSY = 20             # percent of one CPU core; a program doing that much is doing something
 BIG_CACHE = 1e9       # bytes; smaller caches are not worth a line
 STALE_REMINDER = 3    # days; after that the startup reminder keeps quiet until it has looked again
-GROUPS = dict(processes="Running", worktrees="Worktrees", scratch="Session scratch", chats="Old chats")
+GROUPS = dict(processes="Running", worktrees="Worktrees", scratch="Session scratch", chats="Old chats", branches="Merged branches",
+              records="Dead worktree records")
 
 # Matched on the program or the script it runs, never on later arguments: "train.py --model sdxl-turbo" is not turbo.
 ALONE = (r"vite|next|astro|nuxt|vitest|turbo|esbuild|playwright|webpack|parcel|storybook|http-server|live-server|nodemon"
@@ -316,20 +319,34 @@ def stop(members, grace=3.0):
 
 # ---------------------------------------------------------------- git worktrees
 
+OWN_FOLDERS = ("Applications", "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public")  # macOS's, in every home
+
+
+def repos_below(base):
+    """Folders with a .git folder in base, to depth 3. Links are not followed, and a folder that cannot be read counts as empty."""
+    for root, dirs, _ in os.walk(base):
+        if ".git" in dirs:
+            yield root
+        deep = len(Path(root).relative_to(base).parts) >= 3
+        dirs[:] = [] if deep else [d for d in dirs if d not in ("node_modules", ".git")]
+
+
+def broad(folder):
+    """A folder too wide to look through: the home folder and what is above it, macOS's own folders in it, the top two levels of any
+    disk, and Claude's temporary folder."""
+    real = os.path.realpath(folder)
+    return (inside(home(), real) or any(guard.same_name(real) == guard.same_name(os.path.realpath(home() / x)) for x in OWN_FOLDERS)
+            or (not inside(real, home()) and len(Path(real).parts) < 4) or inside(real, scratch_root()))
+
+
 def repos(g):
-    """Main checkouts: where Claude worked, where sessions run, and the usual code folders to depth 3.
-    SWEEP_SCAN_DIRS=dir:dir replaces the usual folders."""
+    """Main checkouts: where Claude worked, where sessions run, and the usual code folders to depth 3. A folder Claude worked in that is
+    in no repo may hold several, so it is looked through the same way. SWEEP_SCAN_DIRS=dir:dir replaces the usual folders."""
     given = os.environ.get("SWEEP_SCAN_DIRS")
     bases = [Path(d).expanduser() for d in given.split(":") if d] if given else [home() / d for d in ("dev", "code", "projects", "src")]
-    spots = [*worked_in(), *g.live.values(), *g.unrecorded]
-    for base in bases:
-        for root, dirs, _ in os.walk(base):
-            if ".git" in dirs:
-                spots.append(root)
-            deep = len(Path(root).relative_to(base).parts) >= 3
-            dirs[:] = [] if deep else [d for d in dirs if d not in ("node_modules", ".git")]
-    found = {}
-    for spot in spots:
+    spots = list(dict.fromkeys([*worked_in(), *g.live.values(), *g.unrecorded, *(x for base in bases for x in repos_below(base))]))
+    found, looked = {}, set(spots)
+    for spot in spots:  # grows while we go
         if spot and os.path.isdir(spot):
             common, ok = git(spot, "rev-parse", "--path-format=absolute", "--git-common-dir")
             if ok and os.path.basename(common) == ".git":
@@ -338,23 +355,42 @@ def repos(g):
                 found[os.path.realpath(common)] = None  # a bare repo with worktrees next to it
             elif not ok and os.path.lexists(os.path.join(spot, ".git")):
                 g.unchecked.append(f"the repo {short(spot)} (git could not read it)")
+            elif not ok and not broad(spot):
+                more = [x for x in repos_below(spot) if x not in looked]
+                looked.update(more)
+                spots += more
     return list(found)
 
 
+def default_branch(repo):
+    """The full name of the branch origin/HEAD means, or "". A local branch can also be called origin/main, so the short name proves nothing."""
+    ref, ok = git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+    return ref if ok and ref.startswith("refs/remotes/origin/") and git(repo, "rev-parse", "-q", "--verify", ref + "^{commit}")[1] else ""
+
+
+REAL = dict(GIT_NO_REPLACE_OBJECTS="1")  # history as git's own clean-up sees it; `git replace` can make a commit look merged
+
+
 def already_in(repo, base, commit):
-    """Whether base has everything commit has: as an ancestor, or because merging it would change nothing (squash merges).
-    The trial merge writes its objects to a throwaway folder, so the repo is not changed. With a merge program set up there is no
-    trial: it would run, and one that always keeps "ours" makes every merge look empty."""
-    if git(repo, "merge-base", "--is-ancestor", commit, base)[1]:
-        return True
-    if git(repo, "config", "--get-regexp", r"^merge\..*\.driver$")[0]:
-        return False
+    """Whether base has everything commit has: as an ancestor, or because merging it would change nothing (squash merges)."""
+    return git(repo, "merge-base", "--is-ancestor", commit, base, env=REAL)[1] or commit in changes_nothing(repo, base, [commit])
+
+
+def changes_nothing(repo, base, commits):
+    """The commits whose merge into base would change nothing. The trial merge writes its objects to a throwaway folder, so the repo is
+    not changed. With a merge program set up there is no trial: it would run, and one that always keeps "ours" makes every merge look empty."""
+    if not commits or git(repo, "config", "--get-regexp", r"^merge\..*\.driver$")[0]:
+        return set()
     common, _ = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    target, known = git(repo, "rev-parse", "--verify", "-q", base + "^{tree}", env=REAL)
+    out = set()
     with tempfile.TemporaryDirectory(prefix="sweep-") as scratch:
-        merged, ok = git(repo, "merge-tree", "--write-tree", base, commit,
-                         env=dict(GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=common + "/objects"))
-    target, known = git(repo, "rev-parse", "--verify", "-q", base + "^{tree}")
-    return ok and known and merged.splitlines()[:1] == [target]
+        for commit in commits if known else ():
+            merged, ok = git(repo, "merge-tree", "--write-tree", base, commit,
+                             env=dict(REAL, GIT_OBJECT_DIRECTORY=scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES=common + "/objects"))
+            if ok and merged.splitlines()[:1] == [target]:
+                out.add(commit)
+    return out
 
 
 def find_worktrees(g, found=None, only=None):
@@ -365,11 +401,10 @@ def find_worktrees(g, found=None, only=None):
         if not ok:
             g.unchecked.append(f"worktrees of {short(repo)} (git failed)")
             continue
-        base, has_base = git(repo, "rev-parse", "--abbrev-ref", "origin/HEAD")
-        base = base if has_base and base != "origin/HEAD" else ""
+        base = default_branch(repo)
         first, *blocks = [dict(line.partition(" ")[::2] for line in b.splitlines()) for b in listing.split("\n\n")]  # the first is the main checkout
         # A bare repo has none, so the worktree on its main branch is what its owner works in.
-        main = {base.split("/", 1)[1]} if base else {"main", "master", git(repo, "symbolic-ref", "--short", "HEAD")[0]}
+        main = {base[len("refs/remotes/origin/"):]} if base else {"main", "master", git(repo, "symbolic-ref", "--short", "HEAD")[0]}
         main = main if "bare" in first else set()
         trees.update({p: (repo, f, base, main) for f in blocks if (p := f.get("worktree")) and "bare" not in f and "prunable" not in f
                       and (not only or p == only["path"])})
@@ -392,16 +427,15 @@ REBUILT = {"node_modules", ".next", ".turbo", ".vite", "__pycache__", ".DS_Store
 def abandoned(path, base):
     """Commits made while on no branch that only this worktree still remembers. git forgets them when the worktree goes."""
     moves, ok = git(path, "reflog", "show", "--format=%gs", "HEAD")
-    left = {m[1] for m in re.finditer(r"^checkout: moving from ([0-9a-f]{40}) to ", moves, re.M)} if ok else set()
+    left = {m[1] for m in re.finditer(r"^checkout: moving from ([0-9a-f]{40,64}) to ", moves, re.M)} if ok else set()
     left = {c for c in left if git(path, "rev-list", "--count", c, "--not", "--branches", "--remotes", "--tags")[0] != "0" and not (base and already_in(path, base, c))}
     count, ok = git(path, "rev-list", "--count", *left, "--not", "--branches", "--remotes", "--tags") if left else ("0", True)
     return int(count) if ok and count.isdigit() else len(left)
 
 
-def worktree_item(g, repo, path, fields, base, named=(False, False, False), listed=(), main=()):
-    hard, soft, status = g.holds(path), [], ""
-    if fields.get("branch", "").replace("refs/heads/", "") in main:
-        hard.append("the main checkout of its repo")
+def wanted_by(g, path, named, listed):
+    """(hard, soft) reasons from sessions, chats and notes that know this worktree."""
+    hard, soft = [], []
     if g.handed_over(path):
         soft.append("a handoff note names it")
     if named[0]:
@@ -417,6 +451,14 @@ def worktree_item(g, repo, path, fields, base, named=(False, False, False), list
         hard.append(f"\"{title}\" in the app's sidebar works in it")
     elif listed is None:
         soft.append("could not check whether a session in the app's sidebar works in it")
+    return hard, soft
+
+
+def worktree_item(g, repo, path, fields, base, named=(False, False, False), listed=(), main=()):
+    hard, (wanted, soft), status = g.holds(path), wanted_by(g, path, named, listed), ""
+    if fields.get("branch", "").replace("refs/heads/", "") in main:
+        hard.append("the main checkout of its repo")
+    hard += wanted
     if inside(path, Path(os.environ.get("CODEX_HOME") or home() / ".codex") / "worktrees"):
         soft.append("the Codex app made it, and may still list it")
     within = [x for x in guard.find(path, {".git", "HEAD"}) if x != os.path.join(path, ".git")
@@ -464,20 +506,347 @@ def worktree_item(g, repo, path, fields, base, named=(False, False, False), list
     if not base:
         soft.append("cannot tell whether it is merged: the repo has no origin/HEAD")
     elif not hard and not already_in(path, base, "HEAD"):
-        soft.append(f"pushed, but not merged into {base}")
-    verdict, why = judge(hard, soft, [f"clean and pushed, and {base} already has all of it"])
+        soft.append(f"pushed, but not merged into {base[len('refs/remotes/'):]}")
+    verdict, why = judge(hard, soft, [f"clean and pushed, and {base[len('refs/remotes/'):]} already has all of it"])
     return item("worktrees", f"{os.path.realpath(path)} {fields.get('HEAD')}", verdict, f"{short(path)} [{branch}]", why,
                 path=path, repo=repo, bytes=total, mark=fingerprint([path]))
 
 
+def change(repo, *args):
+    """Run a git command that changes a repo. Returns "" or why it stopped."""
+    # In a session of its own, so a time limit that ends sweep does not end git halfway and leave a worktree full of "deleted" files.
+    r = subprocess.run((*guard.GIT, "-C", repo, *args), capture_output=True, text=True, errors="replace", env=guard.environment(), start_new_session=True)
+    return "" if r.returncode == 0 else f"git stopped: {(r.stderr.strip().splitlines() or ['no reason given'])[-1][:200]}"
+
+
 def remove_worktree(it):
     """git refuses by itself when files are changed or untracked. The branch stays."""
-    # In a session of its own, so a time limit that ends sweep does not end git halfway and leave a worktree full of "deleted" files.
-    r = subprocess.run((*guard.GIT, "-C", it["repo"], "worktree", "remove", it["path"]), capture_output=True, text=True, errors="replace",
-                       env=guard.environment(), start_new_session=True)
-    if r.returncode == 0 and not os.path.lexists(it["path"]):
-        return "removed" + ("" if it["title"].endswith("[no branch]") else ", its branch stays")
-    return f"git stopped: {(r.stderr.strip().splitlines() or ['no reason given'])[-1][:200]}"
+    stopped = change(it["repo"], "worktree", "remove", it["path"])
+    if stopped or os.path.lexists(it["path"]):
+        return stopped or "git stopped: the folder is still there"
+    return "removed" + ("" if it["title"].endswith("[no branch]") else ", its branch stays")
+
+
+# ---------------------------------------------------------------- dead worktree records
+
+def find_records(g, found=None, only=None):
+    """Worktrees git still lists although their folder, or the .git file in it, is gone. git calls them prunable."""
+    dead = []
+    for repo in [only["repo"]] if only else repos(g) if found is None else found:
+        listing, ok = git(repo, "worktree", "list", "--porcelain")
+        spots = record_folders(repo)
+        if not ok or spots is None:
+            g.unchecked.append(f"dead worktree records of {short(repo)} (git failed)")
+            continue
+        blocks = [dict(line.partition(" ")[::2] for line in b.splitlines()) for b in listing.split("\n\n")]
+        dead += [(repo, f["worktree"], f.get("branch", ""), spots) for f in blocks if "prunable" in f and (not only or f["worktree"] == only["path"])]
+    paths = {path: path for _, path, _, _ in dead}
+    named = g.named_in_chats(paths, calls={p: other_names(p) for p in paths}, hints={p: os.path.basename(p) for p in paths})
+    listed = app_sessions(g) if dead else []
+    return [record_item(g, *d, named[d[1]], listed) for d in dead]
+
+
+def record_folders(repo):
+    """Where git keeps what it knows about each linked worktree (.git/worktrees/<name>), or None when that cannot be read."""
+    common, ok = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    try:
+        return [e.path for e in os.scandir(os.path.join(common, "worktrees")) if e.is_dir()] if ok else None
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+
+
+def points_to(spot):
+    """The .git file a record is about, in its worktree's folder."""
+    try:
+        return os.path.normpath(os.path.join(spot, Path(spot, "gitdir").read_text(encoding="utf-8", errors="replace").rstrip("\n")))
+    except OSError:
+        return os.path.join(spot, "unknown")
+
+
+def moved_to(g, spot, path):
+    """A folder that still points to this record: next to the old place, in the Trash, or where Claude worked."""
+    for marker in (*Path(path).parent.glob("*/.git"), *(home() / ".Trash").glob("*/.git"), *(Path(x, ".git") for x in (*worked_in(), *g.live.values()) if x)):
+        try:
+            text = marker.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue  # a repo of its own, or unreadable
+        if text.startswith("gitdir: ") and inside(os.path.join(marker.parent, text[8:].strip()), spot):
+            return marker.parent
+    return None
+
+
+def record_item(g, repo, path, ref, spots, named, listed):
+    """Never "safe": nothing tells a deleted folder from one that was moved, and a moved one loses its repo with its record."""
+    branch, above = ref.replace("refs/heads/", "", 1), path
+    title, (hard, soft) = f"{short(path)} [{branch or 'no branch'}]", wanted_by(g, path, named, listed)
+    mine, repair = [x for x in spots if points_to(x) == os.path.join(path, ".git")], f"git -C {shlex.quote(repo)} worktree repair"
+    try:
+        os.lstat(path)
+        hard.append(f"its folder is still there without its .git file. `{repair}` reconnects it")
+    except FileNotFoundError:
+        pass
+    except OSError:
+        mine = []
+    if len(mine) != 1:
+        return item("records", f"{repo} {path}", "keep", title, ["could not look at its folder or its record"], path=path, repo=repo)
+    spot = mine[0]
+    hard += [*repo_off_limits(g, repo), *g.holds(path)]
+    while not os.path.lexists(above):
+        above = os.path.dirname(above)
+    if above in ("/", "/Volumes"):
+        hard.append("its folder was on a disk or in a place this Mac cannot see now")
+    if (moved := moved_to(g, spot, path)):
+        hard.append(f"its folder was moved to {short(moved)}. `{repair} {shlex.quote(str(moved))}` reconnects it")
+    if any(os.path.exists(os.path.join(spot, x)) for x in (*PAUSED, "modules")):
+        hard.append("a rebase, merge or bisect is paused in it, or it has submodules")
+    head, _ = git(spot, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+    past = git(spot, "reflog", "show", "--format=%H", "HEAD")[0].split()
+    # A branch's own log keeps what was amended or rebased away on it. What only this log or the record's own refs have goes with it.
+    theirs = git(repo, "log", "-g", "--format=%H", ref)[0].split() if ref else []
+    count, ok = git(spot, "rev-list", "--count", "--ignore-missing", head, *past, *(f"--glob=refs/{x}" for x in ("worktree", "bisect", "rewritten")),
+                    "--not", *theirs, "--branches", "--remotes", "--tags", env=REAL)
+    if not head or not ok:
+        hard.append("git could not read its state")
+    elif count != "0":
+        hard.append(f"{count} commits that only this record remembers")
+    # The branch may have moved on since, so what it had checked out last counts as well.
+    if os.path.lexists(os.path.join(spot, "index")) and not any(git(spot, "diff-index", "--cached", "--quiet", x)[1] for x in (head, *past[:1]) if x):
+        hard.append("holds staged changes that are in no commit")
+    soft.insert(0, "its folder is gone. If you moved it, or its disk is not connected, a yes cuts it off from its repo. "
+                "`git worktree repair <new path>` in the repo reconnects a moved one")
+    verdict, why = judge(hard, soft, [])
+    return item("records", f"{spot} {path}", verdict, title, why, path=path, repo=repo, spot=spot, branch=branch, commit=head, row=title,
+                mark=fingerprint([spot]))
+
+
+def remove_record(it):
+    """Drops one record and never a folder. `git worktree remove` also deletes a folder that has just come back, unless its `git status`
+    there fails, so it gets a setting that makes it fail. `git worktree prune` can drop the record of a worktree that is in use."""
+    stopped = change(it["repo"], "-c", "status.showUntrackedFiles=fail", "worktree", "remove", it["path"])
+    if stopped or os.path.lexists(it["spot"]):
+        return "its folder came back, left alone" if os.path.lexists(it["path"]) else stopped or "git stopped: the record is still there"
+    return "cleared" + (", its branch stays" if it["branch"] else "")
+
+
+# ---------------------------------------------------------------- merged branches
+
+MADE_HERE = ("commit", "cherry-pick", "revert", "am")  # how a branch's log begins a line about a new commit
+STAYING = {"develop", "dev", "staging", "production", "prod", "live", "release", "trunk", "gh-pages"}
+
+
+STILL_THERE = "still on a remote, so a deployment or a pull request may use it"
+
+
+def repo_off_limits(g, repo):
+    """Hard reasons the owner gave for a whole repo. A marker deeper inside protects files there, not git's records."""
+    return (["the keep list could not be read"] if not g.keeps_ok else []) + (
+        ["its repo is on the keep list"] if any(inside(repo, k) or inside(k, repo) for k in g.kept("path")) else []) + (
+        ["its repo is marked with .sweep-keep"] if guard.marked_above(repo) else [])
+
+
+def checkouts(repo):
+    """(branches any checkout is on, whether a rebase, merge or bisect is paused in one), or None when that cannot be read.
+    git's own list leaves out a bare repo's branch and broken records, so the HEAD files count too. The Mac's disk ignores case: after
+    `git switch Fix` the branch fix is in use, under a name git does not match."""
+    listing, ok = git(repo, "worktree", "list", "--porcelain")
+    common, known = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    spots = record_folders(repo)
+    if not ok or not known or spots is None:
+        return None
+    refs = re.findall(r"^branch (.+)$", listing, re.M)
+    try:
+        for spot in (common, *spots):
+            head = Path(spot, "HEAD").read_text(encoding="utf-8", errors="replace")
+            refs += [head[5:].strip()] if head.startswith("ref: ") else []
+    except OSError:
+        return None
+    return {guard.same_name(r) for r in refs}, any(os.path.exists(os.path.join(spot, x)) for spot in (common, *spots) for x in PAUSED)
+
+
+def branch_logs(repo, refs):
+    """{ref: [(when, commit, what happened)]}, newest first, from git's log of every branch, or None when that failed. One call for all."""
+    out, ok = git(repo, "log", "-g", "--date=unix", "--format=%gD%x00%H%x00%gs", *refs)
+    logs = {}
+    for line in out.splitlines():
+        where, commit, what = (line.split("\0", 2) + ["", ""])[:3]
+        if (m := re.fullmatch(r"(.+)@\{(\d+)\}", where)):
+            logs.setdefault(m[1], []).append((int(m[2]), commit, what))
+    return logs if ok else None
+
+
+def worked_on(log):
+    """Whether a commit was made on the branch since it was made or last reset. Without one it only looks merged."""
+    for _, _, what in log:
+        if what.startswith(("branch:", "reset:")):
+            return False
+        if re.match(r"(?:" + "|".join(MADE_HERE) + r")\b", what):
+            return True
+    return False
+
+
+def app_branches(listed):
+    """{branch: title} of what the sessions in the app's sidebar worked on. The app writes "name" or "repo<NUL>name"."""
+    out = {}
+    for text, title, archived, _ in listed or ():
+        for key, value in json.loads(text).items() if not archived else ():
+            for x in (value if isinstance(value, list) else [value]) if "branch" in key.lower() else ():
+                if isinstance(x, str):
+                    out[guard.same_name(x.split("\0")[-1].replace("refs/heads/", "", 1))] = title
+    return out
+
+
+def named_by_running(g, names):
+    """The names a running session used in what it ran: as a whole word, and a plain word such as "fix" only in a git or gh command."""
+    tests = {n: re.compile((rb"" if re.search(r"[\W\d_]", n) else rb"(?<![\w./-])(?:git|gh)\s[^;|&\\\"']*") + rb"(?<![\w-])" + re.escape(n.encode())
+                           + rb"(?![\w/-]|\.\w)") for n in names}
+    found = set()
+    for f in (f for _, live, f in g.chats() if live) if names else ():
+        try:
+            with open(f, "rb") as lines:
+                for x in (x for x in lines if b'"tool_use"' in x):
+                    found |= {n for n, test in tests.items() if n.encode() in x and test.search(x)}
+        except OSError:
+            continue  # named_in_chats already counts it as naming everything
+    return found
+
+
+def find_branches(g, found=None, only=None):
+    """Local branches whose work the default remote branch already has. Remote branches are never looked at as something to clean."""
+    out, left, blind = [], [], []
+    for repo in [only["repo"]] if only else repos(g) if found is None else found:
+        rows, ok = git(repo, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)%00%(upstream)", "refs/heads")
+        busy = checkouts(repo)
+        if not ok or busy is None:
+            g.unchecked.append(f"branches of {short(repo)} (git failed)")
+            continue
+        rows = [line.split("\0") for line in rows.splitlines()]
+        base, same_name = default_branch(repo), guard.same_name
+        merged = set(git(repo, "for-each-ref", f"--merged={base}", "--format=%(refname)", "refs/heads", env=REAL)[0].splitlines()) if base else set()
+        always = {same_name("refs/heads/" + x) for x in ("main", "master", base[len("refs/remotes/origin/"):])}
+        followed = {same_name(up) for ref, _, _, up in rows if up != ref}
+        aliased = {same_name(to) for _, _, to, _ in rows if to}
+        names = [same_name(ref) for ref, *_ in rows]
+        everywhere = repo_off_limits(g, repo)
+        if not base:
+            everywhere.append("the repo has no usable origin/HEAD, so nothing shows what is merged")
+        hooks = git(repo, "config", "--show-scope", "--get-regexp", r"^hook\..*\.command$")[0]
+        if re.search(r"^(local|worktree)", hooks, re.M):  # as in guard.runs_filters, the owner's own git config is trusted
+            everywhere.append("its git settings run a program when a branch changes")
+        if busy[1]:
+            everywhere.append("a rebase, merge or bisect is paused in its repo")
+        unsure = []
+        for ref, commit, alias, upstream in rows:
+            if only and ref != "refs/heads/" + only["branch"]:
+                continue
+            name, hard = same_name(ref), list(everywhere)
+            if name in always:
+                hard.append("a main branch")
+            if name in busy[0]:
+                hard.append("checked out in a worktree")
+            if name in followed:
+                hard.append("another branch tracks it")
+            if alias or name in aliased:
+                hard.append("one name for two branches")
+            if names.count(name) > 1:
+                hard.append("another branch differs only in upper and lower case, which the Mac's disk ignores")
+            b = dict(repo=repo, ref=ref, branch=ref[len("refs/heads/"):], commit=commit, upstream=upstream, base=base, merged=ref in merged)
+            if hard:
+                out.append(branch_item(b, hard, []))
+                if not base and len(hard) == 1 and repo not in blind and git(repo, "remote")[0]:
+                    blind.append(repo)
+            else:
+                unsure.append(b)
+        squashed = changes_nothing(repo, base, [b["commit"] for b in unsure if not b["merged"]])
+        left += [b for b in unsure if b["merged"] or b["commit"] in squashed]
+        out += [branch_item(b, ["not merged into " + base[len("refs/remotes/"):]], []) for b in unsure if not b["merged"] and b["commit"] not in squashed]
+    if blind:
+        g.unchecked.append(f"which branches are merged in {', '.join(map(short, blind[:3]))}{f' and {len(blind) - 3} more repos' if len(blind) > 3 else ''}: git has no "
+                           "record of the remote's main branch. `git remote set-head origin --auto` in the repo adds it, if its remote is called origin")
+    # What costs more is asked only about branches nothing above speaks for.
+    listed = app_sessions(g) if left else []
+    noted = {b["branch"]: f'"gitBranch":{json.dumps(b["branch"], ensure_ascii=False)}' for b in left}  # Claude Code writes it on each line of a chat
+    named, running = g.named_in_chats(noted), named_by_running(g, noted)
+    shown, about = app_branches(listed), {}
+    for repo in dict.fromkeys(b["repo"] for b in left):
+        visits, heads = {}, branch_logs(repo, ["HEAD", *(f"worktrees/{os.path.basename(x)}/HEAD" for x in record_folders(repo) or ())])
+        for when, _, what in (x for log in (heads or {}).values() for x in log):
+            for name in what.split()[3::2] if what.startswith("checkout: moving from ") else ():
+                visits[name] = max(when, visits.get(name, 0))
+        remote, ok = git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes")
+        remotes = git(repo, "remote")[0].splitlines()
+        about[repo] = (branch_logs(repo, [b["ref"] for b in left if b["repo"] == repo]) or {}, visits if heads is not None else None,
+                       {guard.same_name(x) for x in remote.splitlines()} if ok else None, remotes, g.scheduled(repo))
+    for b in left:
+        hard, soft, aside = [], [], []
+        title = shown.get(guard.same_name(b["branch"]))
+        if title:
+            hard.append(f"\"{title}\" in the app's sidebar works on it")
+        elif listed is None:
+            hard.append("could not check whether a session in the app's sidebar works on it")
+        (logs, visits, remote, remotes, scheduled), (live, recent, _) = about[b["repo"]], named[b["branch"]]
+        if live or b["branch"] in running:
+            hard.append("a running session works on it")
+        elif recent or g.used_here(noted[b["branch"]]):
+            soft.append("this session or a chat from the last 3 days worked on it")
+        log = logs.get(b["ref"], [])
+        tips = {commit for _, commit, _ in log} - {b["commit"]}
+        last = max([when for when, _, _ in log[:1]] + [(visits or {}).get(b["branch"], 0)])
+        copies = [x for x in {b["upstream"], *(f"refs/remotes/{r}/{b['branch']}" for r in remotes)} - {b["base"]} if remote and guard.same_name(x) in remote]
+        # A remote branch may be long gone there, and is forgotten here with the next `git fetch --prune`.
+        elsewhere = ("--not", *(f"--exclude={x[len('refs/remotes/'):]}" for x in copies), "--remotes")
+        if not b["merged"]:
+            soft.append("merging it would change nothing (squash-merged, or its changes were undone), but its own commits are not on the main branch"
+                        + (" and are lost if its remote branch is gone" if copies else ""))
+            lost, ok = git(b["repo"], "rev-list", "--count", b["commit"], *elsewhere, env=REAL)
+            if not ok or lost != "0":
+                aside.append(f"loses {lost or '?'} commit{'s' * (lost != '1')}")
+        older, ok = git(b["repo"], "rev-list", "--count", "--ignore-missing", *tips, *elsewhere, b["commit"], env=REAL) if tips else ("0", True)
+        if not ok or older != "0":
+            aside.append(f"loses {older or '?'} older commit{'s' * (older != '1')} only its log has")
+        if copies or remote is None:
+            soft.append(STILL_THERE)
+        if scheduled:
+            soft.append("a login item or a cron job uses its repo")
+        if visits is None:
+            soft.append("could not check when it was last checked out")
+        if log and not worked_on(log):
+            soft.append("no commit was made on it here, so it may be waiting to be used")
+        if guard.same_name(b["branch"]) in STAYING:
+            soft.append("people often keep a branch with this name")
+        if not log:
+            aside.append("last use unknown")
+        elif g.now - last < QUIET_BRANCH * DAY:
+            aside.append(f"used {ago(g.now - last)} ago")
+        out.append(branch_item(b, hard, soft, aside))
+    return out
+
+
+def branch_item(b, hard, soft, aside=()):
+    """aside: reasons that differ from branch to branch. The report prints them next to the name, not as a reason of their own."""
+    verdict, why = judge(hard, [*soft, *aside], [f"the remote's main branch has every commit of it, as of the last fetch, and nobody used it for {QUIET_BRANCH} days"])
+    return item("branches", f"{b['repo']} {b['ref']}", verdict, f"{b['branch']} in {short(b['repo'])}", why, path=b["repo"], repo=b["repo"], row=b["branch"],
+                aside=list(aside), branch=b["branch"], commit=b["commit"], upstream=b["upstream"], mark=b["commit"])
+
+
+def delete_branch(it):
+    """With update-ref, which deletes only while the branch still points to the commit the owner was shown. `git branch -d` cannot ask
+    for that and refuses squash merges; -D is force. But update-ref does not look at checkouts, so that is done right before, and again
+    after, when a branch someone has just switched to is put back. Its settings stay, so making it again also brings back its upstream."""
+    ref, commit = "refs/heads/" + it["branch"], it["commit"]
+    busy = checkouts(it["repo"])
+    if not busy or busy[1] or guard.same_name(ref) in busy[0]:
+        return "left alone: a checkout may be using it"
+    stopped = change(it["repo"], "update-ref", "--no-deref", "-d", ref, commit)
+    if stopped:
+        return stopped
+    back = f"git -C {shlex.quote(it['repo'])} branch {shlex.quote(it['branch'])} {commit}"
+    busy = checkouts(it["repo"])
+    if not busy or guard.same_name(ref) in busy[0]:
+        failed = change(it["repo"], "update-ref", ref, commit, "0" * len(commit))
+        return f"{failed}. It was deleted while something switched to it. Run: {back}" if failed else "left alone: something has just switched to it"
+    return f"deleted. While git still has its commits, this makes it again: {back}"
 
 
 # ---------------------------------------------------------------- session scratch
@@ -506,14 +875,45 @@ def find_scratch(g, mine=None, root=None, only=None):
     named = g.named_in_chats({**{d: f"/s/{d.name}" for d in numbered}, **{d: f"{d.parent.name}/{d.name}" for d in owned}}, QUIET_SCRATCH)
     born = [os.stat(f).st_birthtime for f in (claude_dir() / "sessions").glob("*.json")]
     listed = app_sessions(g) if numbered or owned else []
-    shown = lambda name: next((t for text, t, archived, _ in listed or () if not archived and name in text), None)  # noqa: E731
+    waiting = [(text, f"its session \"{title}\" is still in the app's sidebar") for text, title, archived, _ in listed or () if not archived]
+    unknown = "could not check whether the app still lists its session" if listed is None else ""
+    users = sidebar_users(g, listed or (), [d.name for d in numbered])
     for d in numbered:
-        out.append(scratch_item(g, d, None, mine, *named[d][:2], any(abs(os.stat(d).st_birthtime - b) < 300 for b in born), shown(f"/s/{d.name}/")))
-    out += [scratch_item(g, d, d.name, mine, *named[d][:2], title=shown(d.name)) for d in owned]
+        out.append(scratch_item(g, d, None, mine, *named[d][:2], any(abs(os.stat(d).st_birthtime - b) < 300 for b in born), unknown or users.get(d.name)))
+    out += [scratch_item(g, d, d.name, mine, *named[d][:2], app=unknown or next((why for text, why in waiting if d.name in text), "")) for d in owned]
     return [x for x in out if x]
 
 
-def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False, title=None):
+def sidebar_users(g, listed, numbers):
+    """{number: why a session in the app's sidebar may need s/<number>/}. The app's records don't hold the number, so it is looked for in what
+    those sessions ran, however long ago: a session can wait in the sidebar for weeks, and under several chat ids."""
+    found, left, files, problem = {}, set(numbers), {}, None
+    titles = {sid: title for text, title, archived, _ in listed if left and not archived for key, ids in json.loads(text).items()
+              if key in ("cliSessionId", "priorCliSessionIds", "cliSessionIdsLeftSinceAnswer") for sid in (ids if isinstance(ids, list) else [ids]) if sid}
+    try:
+        for folder in (d for d in (claude_dir() / "projects").iterdir() if titles and d.is_dir()):
+            for name in os.listdir(folder):  # unlike a search, this fails when it cannot look
+                files.setdefault(name.split(".")[0], []).append(os.path.join(folder, name))
+    except OSError as e:
+        files, problem = {}, e
+    for sid, title in titles.items():
+        if sid == g.self_id or not left:
+            continue
+        try:
+            if not any(x.endswith(".jsonl") for x in files.get(sid, ())):
+                raise FileNotFoundError
+            for f in (x for x in files_under(files[sid]) if x.endswith(".jsonl")):
+                with open(f, "rb") as lines:  # one at a time: these can be gigabytes
+                    used = {n.decode() for x in lines if b"/s/" in x and b'"tool_use"' in x for n in re.findall(rb"/s/(\d+)(?![\w-])", x)} & left
+                found.update(dict.fromkeys(used, f"\"{title}\" in the app's sidebar used it"))
+                left -= used
+        except OSError as e:
+            state = "is missing" if isinstance(problem or e, FileNotFoundError) else "cannot be read"
+            return {**dict.fromkeys(left, f"\"{title}\" in the app's sidebar may have used it: its chat {state}"), **found}
+    return found
+
+
+def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False, app=""):
     total, newest, blocked = tree(d)
     if not total and not blocked:
         return None  # empty folders cost nothing
@@ -568,8 +968,8 @@ def scratch_item(g, d, sid, mine, live=False, recent=False, newborn=False, title
         soft.append("this session used it earlier")
     if not own and g.handed_over(d):
         soft.append("a handoff note names it")
-    if not own and title:
-        soft.append(f"its session \"{title}\" is still in the app's sidebar")
+    if not own and app:
+        soft.append(app)
     note = g.named_in_memory(d.name)
     if note:
         soft.append(f"Claude's memory names it ({note.name})")
@@ -928,15 +1328,19 @@ def state(name):
 
 
 def look(groups=tuple(GROUPS), mine=None, days=MIN_CHAT_DAYS, extra=False, only=None):
-    """Run the collectors. One that breaks is reported as unchecked; it never looks like "nothing found". only is one picked worktree or
+    """Run the collectors. One that breaks is reported as unchecked; it never looks like "nothing found". only is one picked worktree, branch or
     scratch folder: looking at all of them again for each would take minutes."""
     g, items, extras, found = Guard(), [], [], None
     jobs = dict(processes=lambda: find_processes(g), worktrees=lambda: find_worktrees(g, found, only), scratch=lambda: find_scratch(g, mine, only=only),
-                chats=lambda: find_chats(g, days))
+                chats=lambda: find_chats(g, days), branches=lambda: find_branches(g, found, only), records=lambda: find_records(g, found, only))
     if not run("git", "--version")[1]:
         g.unchecked.append("anything in a git repo (git itself does not run; try `git --version`)")
-    if ("worktrees" in groups and not only) or extra:
-        found = repos(g)
+    if ({"worktrees", "branches", "records"} & set(groups) and not only) or extra:
+        try:
+            found = repos(g)
+        except Exception as e:  # noqa: BLE001
+            found = []
+            g.unchecked.append(f"which git repos there are ({type(e).__name__}: {e})")
     for name in groups:
         try:
             items += jobs[name]()
@@ -947,13 +1351,13 @@ def look(groups=tuple(GROUPS), mine=None, days=MIN_CHAT_DAYS, extra=False, only=
             extras = notes(g, found)
         except Exception as e:  # noqa: BLE001
             g.unchecked.append(f"the \"worth knowing\" checks ({type(e).__name__}: {e})")
-    return items, extras, list(dict.fromkeys(g.unchecked))
+    return items, extras, list(dict.fromkeys(g.unchecked)), len(found or ())
 
 
 def scan(args):
-    items, extras, unchecked = look(mine=args.mine, days=args.days, extra=True)
+    items, extras, unchecked, looked_at = look(mine=args.mine, days=args.days, extra=True)
     items.sort(key=lambda i: (list(GROUPS).index(i["group"]), ("safe", "ask", "keep").index(i["verdict"]), -i["bytes"]))
-    plan = dict(mine=args.mine, days=args.days, items=items, notes=extras, unchecked=unchecked)
+    plan = dict(mine=args.mine, days=args.days, items=items, notes=extras, unchecked=unchecked, repos=looked_at)
     text, plan["shown"] = report(plan, args.all)
     print(json.dumps(plan, indent=1) if args.json else text, flush=True)  # first: the disk may be too full to save anything
     try:
@@ -970,11 +1374,18 @@ def report(plan, everything=False):
     safe = [i for i in offered if i["verdict"] == "safe"]
     lines.append(f"{len(safe)} safe to clean ({size(sum(i['bytes'] for i in safe))}), {len(offered) - len(safe)} to ask about "
                  f"({size(sum(i['bytes'] for i in offered if i['verdict'] == 'ask'))}). Free disk: {size(shutil.disk_usage(home()).free)}.")
+    lines.append(f"Looked at {plan['repos']} git repo{'s' * (plan['repos'] != 1)}.")
     for group, title in GROUPS.items():
         rows = [i for i in offered if i["group"] == group]
         if not rows:
             continue
         lines += ["", f"{title}  (all safe ones: {group}:safe)" if sum(r["verdict"] == "safe" for r in rows) > 1 else title]
+        if group in ("branches", "records"):
+            lines += by_reason(rows, 10**6 if everything else 15, printed)
+            if (n := sum(STILL_THERE in i["why"] for i in rows)):
+                lines.append(f"  {n} of these {'are' if n > 1 else 'is'} still on a remote as of the last fetch. `git fetch --prune` in their repos, then a new scan, "
+                             "shows which really are.")
+            continue
         shown, last = rows if everything else rows[:15], None
         for i in shown:
             printed.append(i["id"])
@@ -993,10 +1404,12 @@ def report(plan, everything=False):
     kept = [i for i in items if i["verdict"] == "keep" and not i.get("in_use")]
     if kept:
         lines += ["", f"Kept, not offered: {len(kept)} ({size(sum(i['bytes'] for i in kept))})"]
+        reasons = {}
         if everything:
-            lines += [f"  {GROUPS[i['group']].lower()}: {i['title']}: {'; '.join(i['why'])}" for i in kept]
+            for i in kept:
+                reasons.setdefault(f"  {GROUPS[i['group']].lower()}: {'; '.join(i['why'])}: ", []).append(i["title"])
+            lines += [why + ", ".join(titles) for why, titles in reasons.items()]
         else:
-            reasons = {}
             for i in kept:
                 reasons[i["why"][0].split(":")[0]] = reasons.get(i["why"][0].split(":")[0], 0) + 1
             lines.append("  " + "; ".join(f"{n}× {why}" for why, n in sorted(reasons.items(), key=lambda x: -x[1])[:5]))
@@ -1007,6 +1420,26 @@ def report(plan, everything=False):
     if not offered and not plan["unchecked"]:
         lines += ["", "Nothing to clean."]
     return "\n".join(lines), printed
+
+
+def by_reason(rows, limit, printed):
+    """Each reason once, the most common first, and under it one line per repo. Nobody reads the same sentence 140 times."""
+    lines, groups = [], {}
+    for i in rows:
+        why = [w for w in i["why"] if w not in i.get("aside", ())] or ["merged, but see what is next to each name"]
+        groups.setdefault((i["verdict"], "; ".join(why)), {}).setdefault(i["repo"], []).append(i)
+    count = lambda group: sum(map(len, group[1].values()))  # noqa: E731
+    for group in sorted(groups.items(), key=lambda x: (x[0][0] != "safe", -count(x))):
+        (verdict, why), in_repos = group
+        if limit > 0:
+            lines.append(f"  {verdict:<4}  {count(group)} × {why}")
+        for repo, items in list(in_repos.items())[:max(limit, 0)]:
+            lines.append(f"        {plain(short(repo))}: " + ", ".join(
+                f"{i['id']} {plain(i['row'])}" + (f" ({', '.join(i['aside'])})" if i.get("aside") else "") for i in items))
+            printed += [i["id"] for i in items]
+        limit -= len(in_repos)
+    hidden = len({i["id"] for i in rows} - set(printed))
+    return lines + ([f"        and {hidden} more (--all shows them)"] if hidden else [])
 
 
 def clean(args):
@@ -1021,7 +1454,7 @@ def clean(args):
     tally, chats, cleaned, removing, stopped = [0, 0], {}, set(), [], []
 
     def on_signal(*_):
-        """A time limit ends it the way Ctrl-C does, so a half-written archive is removed. A worktree that is going is finished first."""
+        """A time limit ends it the way Ctrl-C does, so a half-written archive is removed. What is going in git is finished first."""
         stopped.append(True)
         if not removing:
             sys.exit(143)
@@ -1030,25 +1463,27 @@ def clean(args):
 
     def tell(key, outcome):
         """Say it and log it right away: if this is cut short, what was already done is on record."""
-        was, worked = picked[key], outcome.startswith(("stopped", "removed", "in the Trash", "archived"))
+        was, worked = picked[key], outcome.startswith(("stopped", "removed", "in the Trash", "archived", "deleted", "cleared"))
         tally[0], tally[1] = tally[0] + worked, tally[1] + (was["bytes"] if worked else 0)
         print(f"{'done' if worked else 'NOT DONE'}  {key}  {was['title']}: {plain(outcome)}", flush=True)
         cleaned.update({key} if worked else ())
         try:
             guard.record(state("log.jsonl"), dict(when=time.strftime("%Y-%m-%d %H:%M:%S"), what=was["title"], group=was["group"],
-                         path=was.get("path") or was.get("paths") or was.get("command"), why=was["why"], outcome=outcome))
+                         path=was.get("path") or was.get("paths") or was.get("command"), why=was["why"], outcome=outcome,
+                         **{k: was[k] for k in ("branch", "commit", "upstream") if k in was}))  # enough to make a deleted branch again
         except OSError as e:
             print(f"  (not written to the log: {e})", file=sys.stderr)
 
     trashable, at_chats = bool(guard.trash_tool()), None
+    in_git = dict(worktrees=remove_worktree, branches=delete_branch, records=remove_record)
     for key, was in picked.items():
         # Each one is looked at again right before it goes. Chats share one look, because they all go together at the end, after
         # retire_chats has checked them once more.
         if was["group"] != "chats":
-            fresh, _, unchecked = look((was["group"],), plan["mine"], plan["days"], only=was if was.get("path") else None)
+            fresh, _, unchecked, _ = look((was["group"],), plan["mine"], plan["days"], only=was if was.get("path") else None)
         else:
             at_chats = at_chats or look(("chats",), plan["mine"], plan["days"])
-            fresh, _, unchecked = at_chats
+            fresh, _, unchecked, _ = at_chats
         now = next((i for i in fresh if i["id"] == key), None)
         stopping = args.do == "stop" and now and now.get("in_use")  # the one thing clean refuses and stop is for
         if args.do == "stop" and was["group"] != "processes":
@@ -1057,9 +1492,9 @@ def clean(args):
             tell(key, no)
         elif was["group"] == "processes":
             tell(key, stop(now["members"]))
-        elif was["group"] == "worktrees":
+        elif was["group"] in in_git:
             removing.append(key)
-            tell(key, remove_worktree(now))
+            tell(key, in_git[was["group"]](now))
             removing.clear()
             if stopped:
                 sys.exit(143)
@@ -1174,7 +1609,7 @@ def main(argv=None):
         write_private(state("hidden.json"), json.dumps(sorted({*read_json(state("hidden.json"), []), *args.ids})))
         return 0
     if args.write_cache:
-        items, _, _ = look()
+        items, *_ = look()
         write_private(state("reminder.json"), json.dumps(dict(made=time.time(), items=items)))
         return 0
     return remind(args.opt_in)

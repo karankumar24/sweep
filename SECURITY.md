@@ -14,12 +14,13 @@ It writes `~/.claude/sweep/` (the last scan, a log of what was cleaned, your kee
 Only `clean` and `stop` change anything else, and only for ids from a scan less than 2 hours old:
 
 - SIGTERM, then SIGKILL, to processes whose pid, start time and command still match the scan
-- `git worktree remove`, never with `--force`
+- `git worktree remove`, never with `--force`: for a worktree, and for git's record of one whose folder is gone
+- `git update-ref -d` for a local branch, only while it still points to the commit the scan showed, and `git update-ref` to put it back when something switched to it at that moment
 - moving files to the Trash with `/usr/bin/trash`. It never runs `rm`
 
 ## What it refuses
 
-Anything a running session started, works in or names; anything on your keep list or marked `.sweep-keep`; uncommitted or unpushed work; your home folder; and anything a check could not cover. `clean` has no flag that overrides this. The Claude app's data folder and virtual machine, installed Claude Code versions, settings and Claude's memory are never offered.
+Anything a running session started, works in or names (a branch counts as named in a git or gh command, not in conversation); anything on your keep list or marked `.sweep-keep`; uncommitted or unpushed work; your home folder; and anything a check could not cover. `clean` has no flag that overrides this. The Claude app's data folder and virtual machine, installed Claude Code versions, settings and Claude's memory are never offered.
 
 ## Limits
 

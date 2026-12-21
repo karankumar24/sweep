@@ -74,6 +74,9 @@ class Sandbox(unittest.TestCase):
             self.addCleanup(p.stop)
         self.addCleanup(subprocess.run, ["/bin/rm", "-rf", str(self.tmp)])
         self.scratch = self.tmp / f"t/claude-{os.getuid()}"
+        # A scan also looks at the repo it is started from. That must not be the real one these tests are in.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.home)
         # The real machine is out of reach: scans see only processes a test started, and no other pid can be signalled.
         self.own, look, kill = set(), sweep.processes_now, os.kill
         self.addCleanup(lambda: [self.end(pid) for pid in self.own])
@@ -406,7 +409,9 @@ class RealProcesses(Sandbox):
         self.assertTrue(any("using it" in w for w in guard.Guard().holds(spot)))
 
 
-class Worktrees(Sandbox):
+class Repo(Sandbox):
+    """A clone in ~/code/app of a repo whose main branch is main."""
+
     def setUp(self):
         super().setUp()
         origin = self.tmp / "origin"
@@ -418,6 +423,8 @@ class Worktrees(Sandbox):
         self.repo, self.origin = self.home / "code/app", origin
         sh("git", "clone", "-q", origin, self.repo)
 
+
+class Worktrees(Repo):
     def tree(self, name="wt", days=9):
         path = self.home / name
         sh("git", "worktree", "add", "-q", "-b", name, path, cwd=self.repo)
@@ -797,6 +804,600 @@ class Worktrees(Sandbox):
         touch(self.claude / "projects/-x" / f"{sid(1)}.jsonl", data=json.dumps(dict(cwd=str(other))).replace(": ", ":").encode())
         self.assertEqual(set(sweep.repos(self.guard())), {str(self.repo), str(other)})
 
+    def worked(self, *folders):
+        for n, folder in enumerate(folders):
+            touch(self.claude / f"projects/w{n}/{sid(n)}.jsonl", data=json.dumps(dict(cwd=str(folder)), separators=(",", ":")).encode())
+
+    def test_tests_never_look_at_the_repo_they_are_in(self):
+        self.assertEqual(sweep.repos(guard.Guard()), [str(self.repo)])
+
+    def test_repos_inside_a_plain_folder_claude_worked_in_are_found(self):
+        hub, plain = self.home / "Work/hub", self.home / "Elsewhere/plain"
+        for path in (hub / "one", hub / "tools/two", plain / "three", hub / "node_modules/dep", hub / "a/b/c/d"):
+            sh("git", "clone", "-q", self.origin, path)
+        self.worked(hub)
+        shut = hub / "shut"
+        shut.mkdir(mode=0)
+        try:
+            found = sweep.repos(self.guard(live={sid(1): str(plain)}))
+        finally:
+            shut.chmod(0o755)
+        self.assertEqual(sorted(found), sorted(map(str, (self.repo, hub / "one", hub / "tools/two", plain / "three"))))
+        self.assertIn("Looked at 3 git repos.", self.call("scan")[1])
+
+    def test_the_home_folder_and_other_broad_ones_are_not_walked(self):
+        sh("git", "clone", "-q", self.origin, self.home / "Anywhere/proj")
+        sh("git", "clone", "-q", self.origin, self.home / "Documents/proj")
+        self.worked(self.home, self.home.parent, "/", "/private/tmp", self.home / "Documents")
+        with mock.patch.object(sweep, "repos_below", side_effect=sweep.repos_below) as walked:
+            self.assertEqual(sweep.repos(self.guard()), [str(self.repo)])
+        self.assertEqual([c.args[0] for c in walked.call_args_list], [self.home / "code"])
+
+    def test_a_link_is_not_followed_to_more_repos(self):
+        hub = self.home / "Work/hub"
+        sh("git", "clone", "-q", self.origin, self.home / "Private/proj")
+        hub.mkdir(parents=True)
+        (hub / "link").symlink_to(self.home / "Private")
+        self.worked(hub)
+        self.assertEqual(sweep.repos(self.guard()), [str(self.repo)])
+
+
+class Branches(Repo):
+    """Merged local branches. The dates in git's logs are set through GIT_COMMITTER_DATE."""
+
+    def then(self, days):
+        return mock.patch.dict(os.environ, GIT_COMMITTER_DATE=f"@{int(time.time() - days * DAY)} +0000")
+
+    def branch(self, name="fix", days=30, commits=1, push=False, merge="merge"):
+        """A branch with commits, made and last used days ago. push: the remote still has the branch.
+        merge: how the remote took it, "merge", "squash" or None."""
+        with self.then(days):
+            sh("git", "switch", "-qc", name, "main", cwd=self.repo)
+            for n in range(commits):
+                touch(self.repo / f"{name}{n}.txt", data=name.encode())
+                sh("git", "add", ".", cwd=self.repo)
+                sh("git", "commit", "-qm", f"{name} {n}", cwd=self.repo)
+            sh("git", "switch", "-q", "main", cwd=self.repo)
+            sh("git", "push", "-q", "origin", f"{name}:refs/heads/{name}", cwd=self.repo)
+            if merge == "merge":
+                sh("git", "merge", "-q", "--no-edit", name, cwd=self.origin)
+            elif merge == "squash":
+                sh("git", "merge", "-q", "--squash", name, cwd=self.origin)
+                sh("git", "commit", "-qm", f"{name} (#1)", cwd=self.origin)
+            if not push:
+                sh("git", "branch", "-qD", name, cwd=self.origin)
+            sh("git", "fetch", "-q", "--prune", cwd=self.repo)
+        return sh("git", "rev-parse", name, cwd=self.repo)
+
+    def found(self, repo=None, **kw):
+        return {i["branch"]: i for i in sweep.find_branches(self.guard(**kw), [str(repo or self.repo)])}
+
+    def why(self, name="fix", **kw):
+        it = self.found(**kw)[name]
+        return it["verdict"], "; ".join(it["why"])
+
+    def late(self):
+        """The branch gets a commit nobody was shown."""
+        tip = sh("git", "commit-tree", "fix^{tree}", "-p", "fix", "-m", "late", cwd=self.repo)
+        sh("git", "update-ref", "refs/heads/fix", tip, cwd=self.repo)
+        return tip
+
+    def exists(self, name="fix"):
+        return subprocess.run(["git", "show-ref", "-q", "--verify", f"refs/heads/{name}"], cwd=self.repo).returncode == 0
+
+    def test_merged_worked_on_and_quiet_is_safe_and_the_printed_command_brings_it_back(self):
+        tip = self.branch(push=False)
+        sh("git", "config", "branch.fix.remote", "origin", cwd=self.repo)
+        sh("git", "config", "branch.fix.merge", "refs/heads/fix", cwd=self.repo)
+        self.branch("other", merge=None)
+        self.assertEqual(self.why(), ("safe", "the remote's main branch has every commit of it, as of the last fetch, and nobody used it for 7 days"))
+        self.call("scan")
+        out = self.call("clean", "branches:safe")[1]
+        self.assertIn("1 of 1 done", out)
+        self.assertEqual([self.exists(x) for x in ("fix", "other", "main")], [False, True, True])
+        entry = json.loads(sweep.state("log.jsonl").read_text())
+        self.assertEqual((entry["commit"], entry["upstream"], entry["branch"], entry["path"]), (tip, "refs/remotes/origin/fix", "fix", str(self.repo)))
+        sh("sh", "-c", out.split("makes it again: ")[1].splitlines()[0])
+        self.assertEqual(sh("git", "for-each-ref", "--format=%(objectname) %(upstream)", "refs/heads/fix", cwd=self.repo), f"{tip} refs/remotes/origin/fix")
+
+    def test_what_is_not_merged_as_it_is_says_what_a_yes_loses(self):
+        self.branch(merge="squash", commits=2)
+        with self.then(30):  # never merged and never pushed: something was added and taken out again
+            sh("git", "switch", "-qc", "idea", "main", cwd=self.repo)
+            touch(self.repo / "idea.txt")
+            sh("git", "add", ".", cwd=self.repo)
+            sh("git", "commit", "-qm", "idea", cwd=self.repo)
+            sh("git", "revert", "--no-edit", "HEAD", cwd=self.repo)
+            sh("git", "switch", "-q", "main", cwd=self.repo)
+        for name in ("fix", "idea"):
+            self.assertEqual(self.why(name), ("ask", "merging it would change nothing (squash-merged, or its changes were undone), but its own commits are not on the "
+                                                     "main branch; loses 2 commits"))
+        self.call("scan")
+        self.assertIn("1 of 1 done", self.call("clean", next(k for k, i in self.plan().items() if i.get("branch") == "fix"))[1])
+
+    def test_a_stale_remote_branch_is_no_copy_of_squashed_commits(self):
+        self.branch(merge="squash", push=True)
+        sh("git", "branch", "-qD", "fix", cwd=self.origin)  # as GitHub does after a merge; nothing here has noticed
+        verdict, why = self.why()
+        self.assertEqual((verdict, "are lost if its remote branch is gone" in why, "loses 1 commit" in why), ("ask", True, True))
+
+    def test_one_the_remote_still_has_may_be_deployed_from(self):
+        for name in ("shop", "release/2.4"):
+            self.branch(name, push=True)
+            verdict, why = self.why(name)
+            self.assertEqual((verdict, why), ("ask", sweep.STILL_THERE))
+        self.branch()
+        sh("git", "branch", "-q", "--set-upstream-to", "origin/shop", "fix", cwd=self.repo)  # the same under another name
+        self.assertEqual(self.why()[0], "ask")
+        sh("git", "branch", "-q", "--set-upstream-to", "origin/main", "fix", cwd=self.repo)  # only where it started
+        self.assertEqual(self.why()[0], "safe", self.why())
+
+    def test_one_another_remote_has_may_be_deployed_from(self):
+        self.branch("shop"), self.branch("feat/shop")
+        sh("git", "init", "-q", "--bare", self.home / "dokku.git")
+        sh("git", "remote", "add", "dokku", self.home / "dokku.git", cwd=self.repo)
+        sh("git", "push", "-q", "dokku", "shop", cwd=self.repo)
+        self.assertEqual(self.why("shop"), ("ask", sweep.STILL_THERE))
+        self.assertEqual(self.why("feat/shop")[0], "safe")
+
+    def test_the_report_says_each_reason_once(self):
+        for n in range(3):
+            self.branch(f"a{n}", push=True)
+        self.branch("b", merge="squash", commits=2), self.branch("c", merge="squash")
+        out = self.call("scan")[1]
+        self.assertEqual([out.count(x) for x in (sweep.STILL_THERE, "merging it would change nothing", "git fetch --prune", "~/code/app: ")], [1, 1, 1, 2])
+        self.assertIn("3 of these are still on a remote", out)
+        self.assertRegex(out, r"ask   2 × merging .*\n +~/code/app: b\w{7} b \(loses 2 commits\), b\w{7} c \(loses 1 commit\)\n")
+
+    def test_only_printed_branches_count_as_shown(self):
+        item = lambda n: dict(id=f"b{n}", verdict="safe", why=["xy"[n % 2]], repo=f"/r{n}", row=str(n))  # noqa: E731
+        printed = []
+        lines = sweep.by_reason([item(n) for n in range(20)], 15, printed)
+        self.assertEqual((len(printed), lines[-1]), (15, "        and 5 more (--all shows them)"))
+
+    def test_one_in_a_repo_a_job_uses_is_asked_about(self):
+        self.branch()
+        touch(self.home / "Library/LaunchAgents/x.plist", data=plistlib.dumps(dict(ProgramArguments=["git", "-C", str(self.repo), "push", "host", "fix"])))
+        self.assertEqual(self.why(), ("ask", "a login item or a cron job uses its repo"))
+
+    def test_work_that_is_not_merged_is_kept(self):
+        for push in (True, False):
+            self.branch(f"x{push}", merge=None, push=push)  # on the remote or not
+            self.assertEqual(self.why(f"x{push}"), ("keep", "not merged into origin/main"))
+
+    def test_main_branches_are_never_offered(self):
+        sh("git", "branch", "-m", "main", "trunk2", cwd=self.origin)
+        sh("git", "fetch", "-q", "--prune", cwd=self.repo)
+        sh("git", "remote", "set-head", "origin", "trunk2", cwd=self.repo)
+        sh("git", "branch", "--no-track", "trunk2", "origin/trunk2", cwd=self.repo)
+        sh("git", "branch", "master", "origin/trunk2", cwd=self.repo)
+        sh("git", "switch", "-q", "--detach", cwd=self.repo)
+        self.assertEqual({k: i["why"] for k, i in self.found().items()}, {x: ["a main branch"] for x in ("main", "master", "trunk2")})
+
+    def test_one_checked_out_anywhere_is_kept(self):
+        for name in ("live", "locked", "dead", "here"):
+            self.branch(name)
+        for name in ("live", "locked", "dead"):
+            sh("git", "worktree", "add", "-q", self.home / name, name, cwd=self.repo)
+        sh("git", "worktree", "lock", self.home / "locked", cwd=self.repo)
+        for name in ("locked", "dead"):
+            subprocess.run(["/bin/rm", "-rf", self.home / name])
+        sh("git", "switch", "-q", "here", cwd=self.repo)
+        self.assertEqual({k: i["why"] for k, i in self.found().items() if k != "main"}, {x: ["checked out in a worktree"] for x in ("live", "locked", "dead", "here")})
+
+    def test_one_checked_out_under_another_case_is_kept(self):
+        self.branch()
+        if subprocess.run(["git", "switch", "-q", "FIX"], cwd=self.repo, capture_output=True).returncode:
+            self.skipTest("this disk knows upper from lower case")
+        self.assertEqual(self.why(), ("keep", "checked out in a worktree"))
+
+    def test_the_branch_of_a_bare_repo_is_kept(self):
+        self.branch(push=True)
+        bare = self.home / "code/b.git"
+        sh("git", "clone", "-q", "--bare", self.origin, bare)
+        sh("git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=bare)
+        sh("git", "fetch", "-q", cwd=bare)
+        sh("git", "remote", "set-head", "origin", "main", cwd=bare)
+        sh("git", "symbolic-ref", "HEAD", "refs/heads/fix", cwd=bare)
+        self.assertEqual(self.found(bare)["fix"]["why"], ["checked out in a worktree"])
+
+    def test_one_in_the_middle_of_a_rebase_is_kept(self):
+        self.branch()
+        touch(self.repo / "fix0.txt", data=b"mine")
+        sh("git", "add", ".", cwd=self.repo)
+        sh("git", "commit", "-qm", "conflict", cwd=self.repo)
+        self.assertEqual(self.why()[0], "safe", self.why())
+        sh("git", "switch", "-q", "fix", cwd=self.repo)
+        self.assertTrue(subprocess.run(["git", "rebase", "main"], cwd=self.repo, capture_output=True).returncode)
+        self.assertEqual(sh("git", "branch", "--show-current", cwd=self.repo), "")  # git calls it detached
+        self.assertEqual(self.why(), ("keep", "a rebase, merge or bisect is paused in its repo"))
+
+    def test_without_a_usable_remote_default_branch_nothing_is_offered(self):
+        self.branch()
+        sh("git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/gone", cwd=self.repo)
+        self.assertEqual(self.why(), ("keep", "the repo has no usable origin/HEAD, so nothing shows what is merged"))
+        sh("git", "remote", "set-head", "origin", "-d", cwd=self.repo)
+        self.assertEqual(self.why(), ("keep", "the repo has no usable origin/HEAD, so nothing shows what is merged"))
+
+    def test_branches_nobody_could_judge_are_not_called_clean(self):
+        self.branch(merge=None)
+        self.assertNotIn("COULD NOT CHECK", self.call("scan")[1])
+        sh("git", "remote", "set-head", "origin", "-d", cwd=self.repo)
+        for n in range(4):
+            other = self.home / f"code/r{n}"
+            sh("git", "clone", "-q", self.origin, other)
+            sh("git", "branch", "-q", "fix", cwd=other)
+            sh("git", "remote", "rename", "origin", "github", cwd=other)
+        sh("git", "init", "-q", self.home / "code/alone")  # no remote: there is nothing to ask about
+        out = self.call("scan")[1]
+        self.assertNotIn("Nothing to clean.", out)
+        lines = [x for x in out.splitlines() if "which branches are merged" in x]
+        self.assertEqual((len(lines), "and 2 more repos" in lines[0], "set-head origin --auto" in lines[0]), (1, True, True))
+
+    def test_a_local_branch_called_origin_main_proves_nothing(self):
+        self.branch(merge=None)
+        sh("git", "branch", "origin/main", "fix", cwd=self.repo)
+        self.assertEqual(self.why(), ("keep", "not merged into origin/main"))
+
+    def test_replaced_history_is_not_believed(self):
+        tip = self.branch(merge=None)
+        base = sh("git", "rev-parse", "origin/main", cwd=self.repo)
+        sh("git", "replace", base, sh("git", "commit-tree", f"{base}^{{tree}}", "-p", tip, "-m", "x", cwd=self.repo), cwd=self.repo)
+        sh("git", "merge-base", "--is-ancestor", "fix", "origin/main", cwd=self.repo)  # what git says by default
+        self.assertEqual(self.why(), ("keep", "not merged into origin/main"))
+
+    def test_the_keep_list_covers_the_branches_of_a_repo(self):
+        self.branch()
+        for line in (self.repo, self.repo / "shots", self.home / "code"):
+            self.keep(f"path {line}")
+            self.assertEqual(self.why(), ("keep", "its repo is on the keep list"), line)
+        self.keep("nonsense")
+        self.assertEqual(self.why(), ("keep", "the keep list could not be read"))
+        self.keep()
+        touch(self.home / "code/.sweep-keep")
+        self.assertEqual(self.why(), ("keep", "its repo is marked with .sweep-keep"))
+
+    def chat(self, n, **line):
+        return touch(self.claude / f"projects/p/{sid(n)}.jsonl", data=json.dumps(line, separators=(",", ":")).encode())
+
+    def test_one_a_session_works_on(self):
+        self.branch()
+        self.chat(1, cwd=str(self.repo), gitBranch="fix")
+        self.assertEqual(self.why(live={sid(1): "/elsewhere"}), ("keep", "a running session works on it"))
+        self.assertEqual(self.why(), ("ask", "this session or a chat from the last 3 days worked on it"))
+        self.chat(1, cwd=str(self.repo), gitBranch="fixture")
+        self.assertEqual(self.why()[0], "safe")
+        self.chat(99, type="tool_use", cwd=str(self.repo), gitBranch="fix")
+        self.assertEqual(self.why()[0], "ask")
+
+    def test_a_running_session_that_names_a_branch(self):
+        self.branch("feat/cart"), self.branch("cart")
+        for command, kept in (("git push dokku cart", "cart"), ("cd x && gh pr view cart", "cart"), ("git log main..cart", "cart"), ("vercel deploy feat/cart", "feat/cart"),
+                              ("npm run cart; git status", ""), ('git commit -m "cart total"', ""), ("git push origin cart-2", "")):
+            self.chat(1, type="tool_use", cwd="/elsewhere", input=dict(command=command))
+            got = self.found(live={sid(1): "/elsewhere"})
+            self.assertEqual([x for x in ("cart", "feat/cart") if got[x]["why"] == ["a running session works on it"]], [kept] if kept else [], command)
+
+    def test_one_the_apps_sidebar_lists(self):
+        self.branch()
+        record = self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json"
+        for key, value in (("workedBranches", ["fix"]), ("writtenBranches", [f"{self.repo}\0fix"]), ("branch", "fix")):
+            touch(record, data=json.dumps({"sessionId": "local_1", "title": "Cart", "isArchived": False, key: value}).encode())
+            self.assertEqual(self.why(), ("keep", '"Cart" in the app\'s sidebar works on it'))
+        touch(record, data=json.dumps(dict(sessionId="local_1", title="Cart", isArchived=True, workedBranches=["fix"])).encode())
+        self.assertEqual(self.why()[0], "safe")
+        touch(record, data=b"{")
+        self.assertEqual(self.why()[0], "keep")
+
+    def test_one_another_branch_tracks_is_kept(self):
+        self.branch()
+        sh("git", "branch", "-q", "--track", "next", "fix", cwd=self.repo)
+        self.assertEqual(self.why(), ("keep", "another branch tracks it"))
+
+    def test_two_names_for_one_branch_are_kept(self):
+        self.branch()
+        sh("git", "symbolic-ref", "refs/heads/alias", "refs/heads/fix", cwd=self.repo)
+        self.assertEqual([self.why(x) for x in ("fix", "alias")], [("keep", "one name for two branches")] * 2)
+
+    def test_names_that_differ_only_in_case_are_kept(self):
+        tip = self.branch()
+        sh("git", "pack-refs", "--all", cwd=self.repo)
+        packed = self.repo / ".git/packed-refs"
+        packed.write_text(packed.read_text().replace(f"{tip} refs/heads/fix\n", f"{tip} refs/heads/fiX\n{tip} refs/heads/fix\n"))
+        self.assertIn("differs only in upper and lower case", self.why()[1])
+
+    def test_a_new_branch_without_commits_is_not_called_merged(self):
+        with self.then(30):
+            sh("git", "branch", "idea", "main", cwd=self.repo)
+        self.assertEqual(self.why("idea"), ("ask", "no commit was made on it here, so it may be waiting to be used"))
+
+    def test_a_branch_started_over_from_main_is_not_called_merged(self):
+        self.branch()
+        self.branch("next")  # so main is somewhere else
+        with self.then(20):
+            sh("git", "branch", "-qf", "fix", "origin/main", cwd=self.repo)
+        self.assertEqual(self.why(), ("ask", "no commit was made on it here, so it may be waiting to be used"))
+
+    def test_a_young_branch_is_asked_about(self):
+        self.branch(days=2.1)
+        self.assertEqual(self.why(), ("ask", "used 2 days ago"))
+
+    def test_an_old_branch_someone_looked_at_lately_is_asked_about(self):
+        self.branch()
+        with self.then(3):
+            sh("git", "switch", "-q", "fix", cwd=self.repo)
+            sh("git", "switch", "-q", "main", cwd=self.repo)
+        self.assertEqual(self.why(), ("ask", "used 3 days ago"))
+
+    def test_a_look_in_another_worktree_counts_too(self):
+        self.branch()
+        sh("git", "worktree", "add", "-q", "--detach", self.home / "wt", cwd=self.repo)
+        with self.then(3):
+            sh("git", "switch", "-q", "fix", cwd=self.home / "wt")
+            sh("git", "switch", "-q", "--detach", cwd=self.home / "wt")
+        self.assertEqual(self.why(), ("ask", "used 3 days ago"))
+
+    def test_checkouts_whose_log_cannot_be_read_are_mentioned(self):
+        self.branch()
+        sh("git", "symbolic-ref", "HEAD", "refs/heads/unborn", cwd=self.repo)
+        self.assertEqual(self.why(), ("ask", "could not check when it was last checked out"))
+
+    def test_a_branch_without_a_log_is_asked_about(self):
+        self.branch()
+        sh("git", "reflog", "expire", "--expire=now", "refs/heads/fix", cwd=self.repo)
+        self.assertEqual(self.why(), ("ask", "last use unknown"))
+
+    def test_commits_only_its_log_remembers_are_mentioned(self):
+        self.branch(merge=None)
+        with self.then(30):
+            sh("git", "switch", "-q", "fix", cwd=self.repo)
+            sh("git", "commit", "-q", "--amend", "-m", "better", cwd=self.repo)
+            sh("git", "push", "-qf", "origin", "fix", cwd=self.repo)
+            sh("git", "switch", "-q", "main", cwd=self.repo)
+        sh("git", "merge", "-q", "fix", cwd=self.origin)
+        sh("git", "branch", "-qD", "fix", cwd=self.origin)
+        sh("git", "fetch", "-q", "--prune", cwd=self.repo)
+        self.assertEqual(self.why(), ("ask", "loses 1 older commit only its log has"))
+
+    def test_a_branch_people_keep_is_asked_about(self):
+        self.branch("develop")
+        self.assertEqual(self.why("develop"), ("ask", "people often keep a branch with this name"))
+
+    def test_one_that_moved_after_the_scan_stays(self):
+        self.branch()
+        self.call("scan")
+        tip = self.late()
+        sh("git", "push", "-q", "origin", "fix", cwd=self.repo)
+        sh("git", "merge", "-q", "fix", cwd=self.origin)  # merged as well, but not what was shown
+        sh("git", "fetch", "-q", cwd=self.repo)
+        self.assertIn("changed since the scan", self.call("clean", "branches:safe")[1])
+        self.assertEqual(sh("git", "rev-parse", "fix", cwd=self.repo), tip)
+
+    def test_one_that_moves_at_the_last_moment_stays(self):
+        self.branch()
+        it = self.found()["fix"]
+        tip = self.late()
+        self.assertIn("git stopped", sweep.delete_branch(it))
+        self.assertEqual(sh("git", "rev-parse", "fix", cwd=self.repo), tip)
+
+    def test_one_checked_out_right_before_stays(self):
+        self.branch()
+        it = self.found()["fix"]
+        sh("git", "switch", "-q", "fix", cwd=self.repo)
+        with mock.patch.object(sweep, "change") as changed:
+            self.assertIn("left alone", sweep.delete_branch(it))
+        changed.assert_not_called()
+
+    def test_one_checked_out_during_the_deletion_is_put_back(self):
+        self.branch()
+        it, real = self.found()["fix"], sweep.change
+
+        def slow(repo, *args):  # someone switches to it after the check
+            if "-d" in args:
+                sh("git", "switch", "-q", "fix", cwd=self.repo)
+            return real(repo, *args)
+        with mock.patch.object(sweep, "change", slow):
+            self.assertIn("left alone", sweep.delete_branch(it))
+        self.assertEqual(sh("git", "rev-parse", "refs/heads/fix", cwd=self.repo), it["commit"])
+
+    def test_deleting_runs_no_hook(self):
+        self.branch()
+        trap = self.tmp / "ran"
+        touch(self.repo / ".git/hooks/reference-transaction", data=f"#!/bin/sh\ntouch {trap}\n".encode()).chmod(0o755)
+        self.call("scan")
+        self.assertIn("1 of 1 done", self.call("clean", "branches:safe")[1])
+        self.assertFalse(trap.exists())
+
+    def test_a_repo_whose_settings_run_a_program_is_refused(self):
+        self.branch()
+        self.call("scan")
+        sh("git", "config", "hook.x.command", "touch /nowhere", cwd=self.repo)
+        self.assertIn("refused: its git settings run a program when a branch changes", self.call("clean", "branches:safe")[1])
+        self.assertTrue(self.exists())
+
+    def test_a_deleted_branch_does_not_hide_that_its_repo_is_gone(self):
+        self.branch()
+        self.chat(1, cwd=str(self.repo))
+        age(self.claude / "projects", 9)
+        self.call("scan")
+        self.assertIn("1 of 1 done", self.call("clean", "branches:safe")[1])
+        self.repo.rename(self.home / "elsewhere")
+        self.assertTrue([n for n in sweep.notes(self.guard(), [], {}) if "is gone" in n["text"]])
+
+    def test_many_branches_take_few_git_calls(self):
+        for n in range(6):
+            self.branch(f"b{n}")
+        with mock.patch.object(sweep, "git", side_effect=sweep.git) as calls:
+            self.assertEqual([i["verdict"] for i in self.found().values()].count("safe"), 6)
+        self.assertLess(calls.call_count, 20)  # about two each for what their logs remember
+
+
+class Records(Repo):
+    """Worktrees git still lists although their folder is gone."""
+
+    def dead(self, name="wt", work=None, gone=True):
+        path = self.home / name
+        sh("git", "worktree", "add", "-q", "-b", name, path, cwd=self.repo)
+        if work:
+            work(path)
+        if gone:
+            subprocess.run(["/bin/rm", "-rf", path])
+        age(self.spot(name), 9)
+        return path
+
+    def spot(self, name="wt"):
+        return self.repo / ".git/worktrees" / name
+
+    def why(self, name="wt", **kw):
+        it = {Path(i["path"]).name: i for i in sweep.find_records(self.guard(**kw), [str(self.repo)])}[name]
+        return it["verdict"], "; ".join(it["why"])
+
+    def detached(self, path):
+        """A commit made on no branch."""
+        sh("git", "checkout", "-q", "--detach", cwd=path)
+        touch(path / "idea.txt")
+        sh("git", "add", ".", cwd=path)
+        sh("git", "commit", "-qm", "idea", cwd=path)
+
+    def clean(self, name="wt"):
+        self.call("scan")
+        return self.call("clean", next(k for k, i in self.plan().items() if i["group"] == "records" and i["path"] == str(self.home / name)))[1]
+
+    def asked(self, name="wt", **kw):
+        """Asked about, and for no other reason than the one that always holds."""
+        verdict, why = self.why(name, **kw)
+        return verdict == "ask" and why.startswith("its folder is gone. If you moved it, or its disk is not connected, a yes cuts it off from its repo.") and "; " not in why
+
+    def test_only_the_picked_record_goes_and_its_branch_stays(self):
+        self.dead(), self.dead("wt2")
+        self.assertTrue(self.asked(), self.why())
+        self.assertIn("cleared, its branch stays", self.clean())
+        self.assertEqual((self.spot().exists(), self.spot("wt2").exists()), (False, True))
+        self.assertIn("wt", sh("git", "branch", cwd=self.repo))
+
+    def test_a_moved_folder_can_still_be_reconnected(self):
+        (self.home / "Archive/old").mkdir(parents=True)
+        self.dead(work=lambda p: p.rename(self.home / "Archive/old/wt"))
+        self.assertTrue(self.asked(), self.why())  # never safe, and the question says how to reconnect it
+        self.call("scan")
+        self.assertNotIn("records:safe", self.call("scan")[1])
+        sh("git", "worktree", "repair", self.home / "Archive/old/wt", cwd=self.repo)
+        self.assertEqual(sweep.find_records(self.guard(), [str(self.repo)]), [])
+
+    def test_a_folder_moved_to_where_sweep_can_see_it_is_kept(self):
+        for n, place in enumerate(("moved", ".Trash/wt", "Work/wt")):
+            (self.home / place).parent.mkdir(exist_ok=True)
+            self.dead(f"w{n}", work=lambda p: p.rename(self.home / place))
+            if n == 2:
+                touch(self.claude / f"projects/p/{sid(1)}.jsonl", 9 * DAY, json.dumps(dict(cwd=str(self.home / place)), separators=(",", ":")).encode())
+            verdict, why = self.why(f"w{n}")
+            self.assertEqual((verdict, f"its folder was moved to ~/{place}." in why), ("keep", True), why)
+
+    def test_a_folder_that_lost_its_git_file_is_kept_with_its_record(self):
+        self.dead(work=lambda p: (p / ".git").unlink(), gone=False)
+        verdict, why = self.why()
+        self.assertEqual((verdict, "its folder is still there without its .git file" in why, "worktree repair` reconnects it" in why), ("keep", True, True))
+        sh("git", "worktree", "repair", cwd=self.repo)
+        self.assertEqual(sweep.find_records(self.guard(), [str(self.repo)]), [])
+
+    def test_the_record_of_a_living_worktree_survives(self):
+        self.dead()
+        sh("git", "worktree", "add", "-q", "-b", "alive", self.home / "alive", cwd=self.repo)
+        (self.spot("alive") / "gitdir").write_text("")  # git mends this by itself, but `git worktree prune` would drop it
+        self.assertIn("cleared", self.clean())
+        self.assertTrue(self.spot("alive").exists())
+        sh("git", "status", cwd=self.home / "alive")
+
+    def test_a_folder_that_comes_back_is_never_deleted(self):
+        path = self.dead()
+        it, real = sweep.find_records(self.guard(), [str(self.repo)])[0], sweep.change
+
+        def back():
+            sh("git", "worktree", "add", "-qf", path, "wt", cwd=self.repo)  # clean, so git itself would delete it
+            touch(path / ".env", data=b"SECRET")
+        with mock.patch.object(sweep, "change", lambda *a: (back(), real(*a))[1]):  # after the last check
+            self.assertEqual(sweep.remove_record(it), "its folder came back, left alone")
+        self.assertEqual((path / ".env").read_bytes(), b"SECRET")
+
+    def test_a_disk_that_may_come_back(self):
+        self.dead()
+        for away in ("/Volumes/Backup Disk/wt", "/workspaces-of-a-container/wt"):
+            (self.spot() / "gitdir").write_text(f"{away}/.git\n")
+            self.assertEqual(self.why(), ("keep", "its folder was on a disk or in a place this Mac cannot see now"))
+        (self.home / "shut").mkdir(mode=0)
+        (self.spot() / "gitdir").write_text(f"{self.home}/shut/wt/.git\n")
+        try:
+            self.assertEqual(self.why(), ("keep", "could not look at its folder or its record"))
+        finally:
+            (self.home / "shut").chmod(0o755)
+
+    def test_a_locked_record_is_kept(self):
+        self.dead(work=lambda p: sh("git", "worktree", "lock", "--reason", "usb", p, cwd=self.repo))
+        self.assertEqual(sweep.find_records(self.guard(), [str(self.repo)]), [])  # git does not call it prunable
+        got = sweep.find_worktrees(self.guard(), [str(self.repo)])[0]
+        self.assertEqual((got["verdict"], "locked in git: usb" in got["why"]), ("keep", True))
+
+    def test_commits_only_the_record_remembers_are_kept(self):
+        def left(path):
+            self.detached(path)
+            sh("git", "checkout", "-q", "b", cwd=path)
+
+        def undone(path):
+            self.detached(path)
+            sh("git", "reset", "-q", "--hard", "HEAD~", cwd=path)
+
+        def own(path):
+            sh("git", "update-ref", "refs/worktree/mine", sh("git", "commit-tree", "HEAD^{tree}", "-m", "x", cwd=path), cwd=path)
+        for name, work in (("a", self.detached), ("b", left), ("c", undone), ("d", own)):
+            self.dead(name, work=work)
+            self.assertEqual(self.why(name), ("keep", "1 commits that only this record remembers"), name)
+
+    def test_what_its_branch_remembers_is_not_lost(self):
+        def amended(path):
+            touch(path / "idea.txt")
+            sh("git", "add", ".", cwd=path)
+            sh("git", "commit", "-qm", "idea", cwd=path)
+            sh("git", "commit", "-q", "--amend", "-m", "better", cwd=path)
+        self.dead(work=amended)
+        self.assertTrue(self.asked(), self.why())
+
+    def test_staged_changes_are_kept(self):
+        def stage(path):
+            touch(path / "new.txt")
+            sh("git", "add", ".", cwd=path)
+        self.dead(work=stage)
+        self.assertEqual(self.why(), ("keep", "holds staged changes that are in no commit"))
+
+    def test_a_branch_that_moved_on_does_not_look_staged(self):
+        self.dead()
+        touch(self.origin / "b.txt")
+        sh("git", "add", ".", cwd=self.origin)
+        sh("git", "commit", "-qm", "two", cwd=self.origin)
+        sh("git", "fetch", "-q", cwd=self.repo)
+        sh("git", "update-ref", "refs/heads/wt", "origin/main", cwd=self.repo)
+        self.assertTrue(self.asked(), self.why())
+
+    def test_a_paused_rebase_in_a_dead_record_is_kept(self):
+        self.dead()
+        (self.spot() / "rebase-merge").mkdir()
+        self.assertIn("a rebase, merge or bisect is paused in it", self.why()[1])
+
+    def test_who_still_wants_it(self):
+        path = self.dead()
+        touch(self.claude / f"projects/p/{sid(1)}.jsonl", data=f"cd {path}".encode())
+        self.assertEqual(self.why(live={sid(1): "/elsewhere"}), ("keep", "a running session talks about it"))
+        self.assertIn("; a chat from the last 3 days names it", self.why()[1])
+        for line in (path, self.repo):
+            self.keep(f"path {line}")
+            self.assertEqual(self.why()[0], "keep", line)
+
+    def test_a_record_that_changed_after_the_scan_stays(self):
+        self.dead()
+        self.call("scan")
+        touch(self.spot() / "ORIG_HEAD", 9 * DAY)
+        self.assertIn("changed since the scan", self.call("clean", next(k for k, i in self.plan().items() if i["group"] == "records"))[1])
+        self.assertTrue(self.spot().exists())
+
 
 class Scratch(Sandbox):
     def make(self, name, days=9, where="-Users-me-app"):
@@ -929,6 +1530,49 @@ class Scratch(Sandbox):
         touch(self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json",
               data=json.dumps(dict(sessionId="local_1", cliSessionId=sid(1), title="Cart", isArchived=False)).encode())
         self.assertIn("still in the app's sidebar", self.find()[sid(1)]["why"][0])
+
+    def test_a_numbered_folder_whose_session_waits_in_the_sidebar(self):
+        self.make("101", where="s"), self.make("102", where="s"), self.make("1010", where="s")
+        record = self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json"
+        listed = lambda archived: touch(record, data=json.dumps(dict(sessionId="local_1", cliSessionId=sid(1), title="Cart", isArchived=archived)).encode())  # noqa: E731
+        call = lambda n: json.dumps(dict(type="tool_use", input=dict(command=f"ls /private/tmp/claude-501/s/{n}/scratchpad"))).encode()  # noqa: E731
+        touch(self.claude / f"projects/p/{sid(1)}.jsonl", 40 * DAY, call(101) + b'\n{"type":"tool_result","content":"/private/tmp/claude-501/s/1010/scratchpad"}')
+        touch(self.claude / f"projects/p/{sid(1)}/subagents/agent-a1.jsonl", 40 * DAY, call(102))
+        listed(False)
+        got = self.find()
+        self.assertEqual({n: got[n]["verdict"] for n in got}, {"101": "ask", "102": "ask", "1010": "safe"})  # it only saw the last one in a listing
+        self.assertEqual(got["101"]["why"], ["\"Cart\" in the app's sidebar used it"])
+        listed(True)
+        self.assertEqual(self.find()["101"]["verdict"], "safe")
+
+    def test_every_chat_of_a_session_in_the_sidebar_counts(self):
+        for n in ("101", "102", "103"):
+            self.make(n, where="s")
+        touch(self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json", data=json.dumps(dict(
+            sessionId="local_1", cliSessionId=sid(1), priorCliSessionIds=[sid(2)], cliSessionIdsLeftSinceAnswer=[sid(3)], title="Cart", isArchived=False)).encode())
+        for n in (1, 2, 3):
+            touch(self.claude / f"projects/p{n}/{sid(n)}.jsonl", 40 * DAY, json.dumps(dict(type="tool_use", input=dict(command=f"cd /private/tmp/claude-501/s/10{n}"))).encode())
+        self.assertEqual({i["verdict"] for i in self.find().values()}, {"ask"})
+
+    def test_a_session_in_the_sidebar_whose_chat_cannot_be_read(self):
+        self.make("101", where="s")
+        touch(self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json",
+              data=json.dumps(dict(sessionId="local_1", cliSessionId=sid(1), title="Cart", isArchived=False)).encode())
+        maybe = ["\"Cart\" in the app's sidebar may have used it: its chat cannot be read"]
+        self.assertEqual(self.find()["101"]["why"], [maybe[0].replace("cannot be read", "is missing")])
+        chat = touch(self.claude / f"projects/p/{sid(1)}.jsonl", 40 * DAY)
+        self.assertEqual(self.find()["101"]["verdict"], "safe")
+        for path in (chat, chat.parent):
+            path.chmod(0)
+            try:
+                self.assertEqual(self.find()["101"]["why"], maybe, path)
+            finally:
+                path.chmod(0o755)
+
+    def test_scratch_is_never_safe_when_the_apps_list_cannot_be_read(self):
+        self.make("101", where="s"), self.make(sid(1))
+        touch(self.home / "Library/Application Support/Claude/claude-code-sessions/a/b/local_1.json", data=b"{broken")
+        self.assertEqual({i["verdict"] for i in self.find().values()}, {"ask"})
 
     def test_git_leftovers_are_described_truthfully(self):
         d = self.make(sid(1))
@@ -1458,6 +2102,13 @@ class Contract(Sandbox):
         self.assertIn("COULD NOT CHECK", out)
         self.assertIn("session scratch (PermissionError: nope)", out)
         self.assertNotIn("Nothing to clean.", out)
+
+    def test_a_broken_search_for_repos_does_not_stop_the_scan(self):
+        self.seed()
+        with mock.patch.object(sweep, "repos", side_effect=PermissionError("nope")):
+            out = self.call("scan")[1]
+        self.assertIn("which git repos there are (PermissionError: nope)", out)
+        self.assertIn("1 safe to clean", out)
 
     def test_a_broken_keep_list_stops_all_cleaning(self):
         d = self.seed()
