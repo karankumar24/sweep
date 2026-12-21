@@ -14,7 +14,7 @@
 
 ---
 
-Agents start things and forget them. A dev server from Tuesday still holds port 5173, test browsers idle in the background, worktrees pile up for branches that merged days ago, and finished sessions leave gigabytes of temporary files. sweep finds them.
+Agents start things and forget them. A dev server from Tuesday still holds port 5173, test browsers idle in the background, worktrees and branches pile up long after they merged, and finished sessions leave gigabytes of temporary files. sweep finds them.
 
 ```text
 You:     /sweep
@@ -38,13 +38,13 @@ Claude:  Here's what nobody needs any more. Which should go?
 - **The rules are code, not good intentions.** Claude can't stop or delete anything itself. A tested script does, and it proves each item again right before it acts.
 - **In use means off limits.** Anything a running session started, works in or talks about is refused, whatever you or Claude pick.
 - **No proof, no "safe".** If a check can't run, sweep says so instead of guessing.
-- **You can take it back.** Files go to the Trash, worktrees keep their branch, and old chats go into an archive you can restore from.
+- **You can take it back.** Files go to the Trash, worktrees keep their branch, and old chats go into an archive you can restore from. For a deleted branch you get the command that makes it again, which works while git still has its commits.
 
 [The guide](docs/guide.md) has the rest: what counts as proof, keep lists, and using the script on its own.
 
 ## Install
 
-Needs macOS and Python 3.9 or newer, which comes with Apple's command line tools. Moving files to the Trash needs macOS 15; on older versions sweep still stops processes and removes worktrees. Paste this in your terminal:
+Needs macOS and Python 3.9 or newer, which comes with Apple's command line tools. Moving files to the Trash needs macOS 15; on older versions sweep still stops processes and cleans up worktrees and branches. Paste this in your terminal:
 
 ```bash
 DIR=$(mktemp -d)
